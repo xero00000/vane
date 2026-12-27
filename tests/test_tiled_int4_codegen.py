@@ -14,7 +14,7 @@ Verifies (100% CPU-only, zero GPU invocations):
      imports cleanly on CPU, and satisfies static autograd arity & Triton mask invariants.
   3. General INT4-weight fused `.vane` kernels compile through `emit_general_triton` with
      `_vane_dequant_dot_tiled_fwd_kernel` and `_vane_dequant_dot_tiled_bwd_a_kernel`.
-  4. Exact CPU mathematical equivalence (NumPy + PyTorch FP64 reference) of the tiled register-only
+  4. Exact CPU mathematical equivalence (pure PyTorch FP32 vs FP64 reference) of the tiled register-only
      INT4 unpack + `tl.dot` forward and frozen-base QLoRA backward across power-of-2,
      non-power-of-2, decode `M < 16`, varying `GROUP_SIZE` vs `BLOCK_K`, and INT4 extreme values.
 """
@@ -27,9 +27,9 @@ from pathlib import Path
 import py_compile
 import subprocess
 import sys
+import types
 from typing import Any
 
-import numpy as np
 import pytest
 import torch
 
@@ -56,12 +56,34 @@ def _parse_and_compile_python(source: str, filename: str, tmp_path: Path) -> tup
     return tree, py_path
 
 
+def _make_triton_cpu_stubs() -> tuple[types.ModuleType, types.ModuleType]:
+    triton_stub = types.ModuleType("triton")
+    tl_stub = types.ModuleType("triton.language")
+    tl_stub.constexpr = Any  # type: ignore[attr-defined]
+    triton_stub.language = tl_stub  # type: ignore[attr-defined]
+    triton_stub.jit = lambda fn=None, **_kw: (fn if fn is not None else (lambda f: f))  # type: ignore[attr-defined]
+    triton_stub.next_power_of_2 = lambda n: 1 if n <= 1 else 1 << (int(n) - 1).bit_length()  # type: ignore[attr-defined]
+    triton_stub.cdiv = lambda a, b: (int(a) + int(b) - 1) // int(b)  # type: ignore[attr-defined]
+    return triton_stub, tl_stub
+
+
 def _load_cpu_module(py_path: Path, mod_name: str) -> Any:
-    spec = importlib.util.spec_from_file_location(mod_name, py_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    injected = False
+    if importlib.util.find_spec("triton") is None and "triton" not in sys.modules:
+        triton_stub, tl_stub = _make_triton_cpu_stubs()
+        sys.modules["triton"] = triton_stub
+        sys.modules["triton.language"] = tl_stub
+        injected = True
+    try:
+        spec = importlib.util.spec_from_file_location(mod_name, py_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        if injected:
+            sys.modules.pop("triton.language", None)
+            sys.modules.pop("triton", None)
 
 
 def _iter_triton_jit_functions(tree: ast.Module) -> list[ast.FunctionDef]:
@@ -288,86 +310,96 @@ kernel custom_qint4_geglu_fused<H=256, N=128, G=32, BLOCK_SIZE=64, EPS=1e-6>(
 # 2. CPU Mathematical Equivalence of Tiled Register-Only INT4 Unpack + tl.dot
 # ---------------------------------------------------------------------------
 
-def _pack_signed_int4_np(w_int8: np.ndarray) -> np.ndarray:
+def _pack_signed_int4_torch(w_int8: torch.Tensor) -> torch.Tensor:
     """Pack signed INT4 values in [-8, 7] along even last dim into uint8 (lo nibble, hi nibble)."""
     assert w_int8.shape[-1] % 2 == 0
-    lo = (w_int8[..., 0::2].astype(np.int32) & 0xF).astype(np.uint8)
-    hi = (w_int8[..., 1::2].astype(np.int32) & 0xF).astype(np.uint8)
-    return np.ascontiguousarray(lo | (hi << 4))
+    lo = (w_int8[..., 0::2].to(torch.int32) & 0xF).to(torch.uint8)
+    hi = (w_int8[..., 1::2].to(torch.int32) & 0xF).to(torch.uint8)
+    return (lo | (hi << 4)).contiguous()
 
 
 def _cpu_simulate_tiled_int4_dot_fwd(
-    a: np.ndarray,           # [M, H] float32
-    w_q: np.ndarray,         # [N, H // 2] uint8
-    scales: np.ndarray,      # [N, H // G] float32
+    a: torch.Tensor,           # [M, H] float32
+    w_q: torch.Tensor,         # [N, H // 2] uint8
+    scales: torch.Tensor,      # [N, H // G] float32
     *,
     group_size: int,
     block_m: int,
     block_n: int,
     block_k: int,
     dot_dtype: str = "fp32",
-) -> np.ndarray:
+) -> torch.Tensor:
     """Line-by-line CPU mirror of `_vane_dequant_dot_tiled_fwd_kernel` (including 2D masking)."""
     M, H = a.shape
     N, h_bytes = w_q.shape
     assert h_bytes * 2 == H
-    out = np.zeros((M, N), dtype=np.float32)
+    out = torch.zeros((M, N), dtype=torch.float32)
 
     for m0 in range(0, M, block_m):
-        offs_m = m0 + np.arange(block_m)
+        offs_m = m0 + torch.arange(block_m, dtype=torch.long)
         mask_m = offs_m < M
-        m_safe = np.minimum(offs_m, M - 1)
+        m_safe = torch.clamp(offs_m, max=M - 1)
 
         for n0 in range(0, N, block_n):
-            offs_n = n0 + np.arange(block_n)
+            offs_n = n0 + torch.arange(block_n, dtype=torch.long)
             mask_n = offs_n < N
-            n_safe = np.minimum(offs_n, N - 1)
+            n_safe = torch.clamp(offs_n, max=N - 1)
 
-            acc = np.zeros((block_m, block_n), dtype=np.float32)
+            acc = torch.zeros((block_m, block_n), dtype=torch.float32)
             for k0 in range(0, H, block_k):
-                offs_k = k0 + np.arange(block_k)
+                offs_k = k0 + torch.arange(block_k, dtype=torch.long)
                 mask_k = offs_k < H
-                k_safe = np.minimum(offs_k, H - 1)
+                k_safe = torch.clamp(offs_k, max=H - 1)
 
-                a_tile = np.where(
+                a_tile = torch.where(
                     mask_m[:, None] & mask_k[None, :],
                     a[m_safe[:, None], k_safe[None, :]],
-                    np.float32(0.0),
-                ).astype(np.float32)
+                    torch.tensor(0.0, dtype=torch.float32),
+                )
 
-                kb_offs = (k0 >> 1) + np.arange(block_k // 2)
+                kb_offs = (k0 >> 1) + torch.arange(block_k // 2, dtype=torch.long)
                 kb_mask = kb_offs < h_bytes
-                kb_safe = np.minimum(kb_offs, h_bytes - 1)
+                kb_safe = torch.clamp(kb_offs, max=h_bytes - 1)
                 w_mask = mask_n[:, None] & kb_mask[None, :]
 
-                bq = np.where(w_mask, w_q[n_safe[:, None], kb_safe[None, :]], np.uint8(0))
-                lo_u = (bq & 0xF).astype(np.int32)
-                hi_u = ((bq >> 4) & 0xF).astype(np.int32)
-                lo_q = np.where(lo_u >= 8, lo_u - 16, lo_u).astype(np.float32)
-                hi_q = np.where(hi_u >= 8, hi_u - 16, hi_u).astype(np.float32)
+                bq = torch.where(
+                    w_mask,
+                    w_q[n_safe[:, None], kb_safe[None, :]],
+                    torch.tensor(0, dtype=torch.uint8),
+                ).to(torch.int32)
+                lo_u = bq & 0xF
+                hi_u = (bq >> 4) & 0xF
+                lo_q = torch.where(lo_u >= 8, lo_u - 16, lo_u).to(torch.float32)
+                hi_q = torch.where(hi_u >= 8, hi_u - 16, hi_u).to(torch.float32)
 
                 if (group_size >= block_k) and ((group_size % block_k) == 0):
                     grp_idx = k0 // group_size
-                    sv = np.where(mask_n[:, None], scales[n_safe, grp_idx][:, None], np.float32(0.0))
+                    sv = torch.where(
+                        mask_n[:, None],
+                        scales[n_safe, grp_idx][:, None],
+                        torch.tensor(0.0, dtype=torch.float32),
+                    )
                 else:
-                    grp_offs = np.minimum((kb_offs << 1) // group_size, scales.shape[1] - 1)
-                    sv = np.where(w_mask, scales[n_safe[:, None], grp_offs[None, :]], np.float32(0.0))
+                    grp_offs = torch.clamp((kb_offs << 1) // group_size, max=scales.shape[1] - 1)
+                    sv = torch.where(
+                        w_mask,
+                        scales[n_safe[:, None], grp_offs[None, :]],
+                        torch.tensor(0.0, dtype=torch.float32),
+                    )
 
                 # Register-only interleave + transpose -> dequant_w_tile [BLOCK_K, BLOCK_N]
-                lo_w = lo_q * sv
-                hi_w = hi_q * sv
-                w_nk = np.empty((block_n, block_k), dtype=np.float32)
-                w_nk[:, 0::2] = lo_w
-                w_nk[:, 1::2] = hi_w
-                dequant_w_tile = w_nk.T  # [BLOCK_K, BLOCK_N]
+                w_nk = torch.empty((block_n, block_k), dtype=torch.float32)
+                w_nk[:, 0::2] = lo_q * sv
+                w_nk[:, 1::2] = hi_q * sv
+                dequant_w_tile = w_nk.t()  # [BLOCK_K, BLOCK_N]
 
                 if dot_dtype == "fp16":
-                    a_tc = a_tile.astype(np.float16).astype(np.float32)
-                    w_tc = dequant_w_tile.astype(np.float16).astype(np.float32)
+                    a_tc = a_tile.to(torch.float16).float()
+                    w_tc = dequant_w_tile.to(torch.float16).float()
                     acc += a_tc @ w_tc
                 elif dot_dtype == "bf16":
-                    a_tc = torch.from_numpy(a_tile).to(torch.bfloat16).float().numpy()
-                    w_tc = torch.from_numpy(dequant_w_tile).to(torch.bfloat16).float().numpy()
+                    a_tc = a_tile.to(torch.bfloat16).float()
+                    w_tc = dequant_w_tile.to(torch.bfloat16).float()
                     acc += a_tc @ w_tc
                 else:
                     acc += a_tile @ dequant_w_tile
@@ -379,60 +411,71 @@ def _cpu_simulate_tiled_int4_dot_fwd(
 
 
 def _cpu_simulate_tiled_int4_dot_bwd_a(
-    go: np.ndarray,          # [M, N] float32
-    w_q: np.ndarray,         # [N, H // 2] uint8
-    scales: np.ndarray,      # [N, H // G] float32
+    go: torch.Tensor,          # [M, N] float32
+    w_q: torch.Tensor,         # [N, H // 2] uint8
+    scales: torch.Tensor,      # [N, H // G] float32
     *,
     group_size: int,
     block_m: int,
     block_n: int,
     block_k: int,
-) -> np.ndarray:
+) -> torch.Tensor:
     """Line-by-line CPU mirror of `_vane_dequant_dot_tiled_bwd_a_kernel` (dA = dOut @ W_deq)."""
     M, N = go.shape
     N_w, h_bytes = w_q.shape
     assert N_w == N
     H = h_bytes * 2
-    da = np.zeros((M, H), dtype=np.float32)
+    da = torch.zeros((M, H), dtype=torch.float32)
 
     for m0 in range(0, M, block_m):
-        offs_m = m0 + np.arange(block_m)
+        offs_m = m0 + torch.arange(block_m, dtype=torch.long)
         mask_m = offs_m < M
-        m_safe = np.minimum(offs_m, M - 1)
+        m_safe = torch.clamp(offs_m, max=M - 1)
 
         for k0 in range(0, H, block_k):
-            offs_k = k0 + np.arange(block_k)
-            kb_offs = (k0 >> 1) + np.arange(block_k // 2)
+            kb_offs = (k0 >> 1) + torch.arange(block_k // 2, dtype=torch.long)
             kb_mask = kb_offs < h_bytes
-            kb_safe = np.minimum(kb_offs, h_bytes - 1)
+            kb_safe = torch.clamp(kb_offs, max=h_bytes - 1)
 
-            acc = np.zeros((block_m, block_k), dtype=np.float32)
+            acc = torch.zeros((block_m, block_k), dtype=torch.float32)
             for n0 in range(0, N, block_n):
-                offs_n = n0 + np.arange(block_n)
+                offs_n = n0 + torch.arange(block_n, dtype=torch.long)
                 mask_n = offs_n < N
-                n_safe = np.minimum(offs_n, N - 1)
+                n_safe = torch.clamp(offs_n, max=N - 1)
                 w_mask = mask_n[:, None] & kb_mask[None, :]
 
-                go_tile = np.where(
+                go_tile = torch.where(
                     mask_m[:, None] & mask_n[None, :],
                     go[m_safe[:, None], n_safe[None, :]],
-                    np.float32(0.0),
-                ).astype(np.float32)
+                    torch.tensor(0.0, dtype=torch.float32),
+                )
 
-                bq = np.where(w_mask, w_q[n_safe[:, None], kb_safe[None, :]], np.uint8(0))
-                lo_u = (bq & 0xF).astype(np.int32)
-                hi_u = ((bq >> 4) & 0xF).astype(np.int32)
-                lo_q = np.where(lo_u >= 8, lo_u - 16, lo_u).astype(np.float32)
-                hi_q = np.where(hi_u >= 8, hi_u - 16, hi_u).astype(np.float32)
+                bq = torch.where(
+                    w_mask,
+                    w_q[n_safe[:, None], kb_safe[None, :]],
+                    torch.tensor(0, dtype=torch.uint8),
+                ).to(torch.int32)
+                lo_u = bq & 0xF
+                hi_u = (bq >> 4) & 0xF
+                lo_q = torch.where(lo_u >= 8, lo_u - 16, lo_u).to(torch.float32)
+                hi_q = torch.where(hi_u >= 8, hi_u - 16, hi_u).to(torch.float32)
 
                 if (group_size >= block_k) and ((group_size % block_k) == 0):
                     grp_idx = k0 // group_size
-                    sv = np.where(mask_n[:, None], scales[n_safe, grp_idx][:, None], np.float32(0.0))
+                    sv = torch.where(
+                        mask_n[:, None],
+                        scales[n_safe, grp_idx][:, None],
+                        torch.tensor(0.0, dtype=torch.float32),
+                    )
                 else:
-                    grp_offs = np.minimum((kb_offs << 1) // group_size, scales.shape[1] - 1)
-                    sv = np.where(w_mask, scales[n_safe[:, None], grp_offs[None, :]], np.float32(0.0))
+                    grp_offs = torch.clamp((kb_offs << 1) // group_size, max=scales.shape[1] - 1)
+                    sv = torch.where(
+                        w_mask,
+                        scales[n_safe[:, None], grp_offs[None, :]],
+                        torch.tensor(0.0, dtype=torch.float32),
+                    )
 
-                w_nk = np.empty((block_n, block_k), dtype=np.float32)
+                w_nk = torch.empty((block_n, block_k), dtype=torch.float32)
                 w_nk[:, 0::2] = lo_q * sv
                 w_nk[:, 1::2] = hi_q * sv
                 acc += go_tile @ w_nk
@@ -463,74 +506,74 @@ def _cpu_simulate_tiled_int4_dot_bwd_a(
 def test_tiled_int4_unpack_and_dot_cpu_mathematical_equivalence(
     M: int, H: int, N: int, G: int, bm: int, bn: int, bk: int
 ) -> None:
-    rng = np.random.default_rng(1000 + M * 13 + H * 7 + N * 3 + G)
-    x = (rng.standard_normal((M, H)) * 0.5).astype(np.float32)
-    gamma = (rng.standard_normal((H,)) * 0.3 + 1.0).astype(np.float32)
-    wg_i = rng.integers(-8, 8, size=(N, H), dtype=np.int8)
-    wu_i = rng.integers(-8, 8, size=(N, H), dtype=np.int8)
+    gen = torch.Generator().manual_seed(1000 + M * 13 + H * 7 + N * 3 + G)
+    x = torch.randn((M, H), generator=gen, dtype=torch.float32) * 0.5
+    gamma = torch.randn((H,), generator=gen, dtype=torch.float32) * 0.3 + 1.0
+    wg_i = torch.randint(-8, 8, (N, H), generator=gen, dtype=torch.int8)
+    wu_i = torch.randint(-8, 8, (N, H), generator=gen, dtype=torch.int8)
     # Explicitly stamp signed INT4 extremes (-8 and +7) into both lo and hi nibble positions
     wg_i[0, 0], wg_i[0, 1] = -8, 7
     wg_i[-1, -2], wg_i[-1, -1] = 7, -8
     wu_i[0, 0], wu_i[0, 1] = 7, -8
 
-    sg = (rng.random((N, H // G)) * 0.08 + 0.02).astype(np.float32)
-    su = (rng.random((N, H // G)) * 0.08 + 0.02).astype(np.float32)
-    wg_q = _pack_signed_int4_np(wg_i)
-    wu_q = _pack_signed_int4_np(wu_i)
-    grad_out = rng.standard_normal((M, N)).astype(np.float32)
+    sg = torch.rand((N, H // G), generator=gen, dtype=torch.float32) * 0.08 + 0.02
+    su = torch.rand((N, H // G), generator=gen, dtype=torch.float32) * 0.08 + 0.02
+    wg_q = _pack_signed_int4_torch(wg_i)
+    wu_q = _pack_signed_int4_torch(wu_i)
+    grad_out = torch.randn((M, N), generator=gen, dtype=torch.float32)
     eps = 1e-6
 
     # PyTorch FP64 gold reference (forward + backward wrt x and gamma)
-    x_t = torch.from_numpy(x).to(torch.float64).requires_grad_(True)
-    g_t = torch.from_numpy(gamma).to(torch.float64).requires_grad_(True)
-    wg_fp64 = torch.from_numpy(wg_i).to(torch.float64) * torch.from_numpy(sg).to(torch.float64).repeat_interleave(G, dim=1)
-    wu_fp64 = torch.from_numpy(wu_i).to(torch.float64) * torch.from_numpy(su).to(torch.float64).repeat_interleave(G, dim=1)
+    x_t = x.to(torch.float64).requires_grad_(True)
+    g_t = gamma.to(torch.float64).requires_grad_(True)
+    wg_fp64 = wg_i.to(torch.float64) * sg.to(torch.float64).repeat_interleave(G, dim=1)
+    wu_fp64 = wu_i.to(torch.float64) * su.to(torch.float64).repeat_interleave(G, dim=1)
     inv_rms_ref = torch.rsqrt(x_t.pow(2).mean(dim=-1, keepdim=True) + eps)
     xn_ref = x_t * inv_rms_ref * g_t
     y_ref = torch.nn.functional.silu(xn_ref @ wg_fp64.t()) * (xn_ref @ wu_fp64.t())
-    dx_ref, dgamma_ref = torch.autograd.grad(y_ref, (x_t, g_t), torch.from_numpy(grad_out).to(torch.float64))
+    dx_ref, dgamma_ref = torch.autograd.grad(y_ref, (x_t, g_t), grad_out.to(torch.float64))
 
     # Tiled register-only FP32 forward
-    inv_rms = 1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + np.float32(eps))
-    x_norm = (x * inv_rms * gamma[None, :]).astype(np.float32)
+    inv_rms = torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + eps)
+    x_norm = x * inv_rms * gamma[None, :]
     gate_pre = _cpu_simulate_tiled_int4_dot_fwd(x_norm, wg_q, sg, group_size=G, block_m=bm, block_n=bn, block_k=bk, dot_dtype="fp32")
     up_pre = _cpu_simulate_tiled_int4_dot_fwd(x_norm, wu_q, su, group_size=G, block_m=bm, block_n=bn, block_k=bk, dot_dtype="fp32")
-    sig = 1.0 / (1.0 + np.exp(-gate_pre))
+    sig = torch.sigmoid(gate_pre)
     y_tiled = (gate_pre * sig) * up_pre
 
     # Tiled register-only FP32 backward (exact frozen-base QLoRA)
-    d_u = (grad_out * (gate_pre * sig)).astype(np.float32)
-    d_g = (grad_out * up_pre * sig * (1.0 + gate_pre * (1.0 - sig))).astype(np.float32)
+    d_u = grad_out * (gate_pre * sig)
+    d_g = grad_out * up_pre * sig * (1.0 + gate_pre * (1.0 - sig))
     d_xnorm = (
         _cpu_simulate_tiled_int4_dot_bwd_a(d_g, wg_q, sg, group_size=G, block_m=bm, block_n=bn, block_k=bk)
         + _cpu_simulate_tiled_int4_dot_bwd_a(d_u, wu_q, su, group_size=G, block_m=bm, block_n=bn, block_k=bk)
     )
-    d_gamma = np.sum(d_xnorm * (x * inv_rms), axis=0)
+    d_gamma = (d_xnorm * (x * inv_rms)).sum(dim=0)
     a_bwd = d_xnorm * gamma[None, :]
-    dot_ax = np.sum(a_bwd * x, axis=1, keepdims=True)
-    d_x = inv_rms * a_bwd - (inv_rms**3 / float(H)) * dot_ax * x
+    dot_ax = (a_bwd * x).sum(dim=1, keepdim=True)
+    d_x = inv_rms * a_bwd - (inv_rms.pow(3) / float(H)) * dot_ax * x
 
-    fwd_err = float(np.max(np.abs(y_tiled.astype(np.float64) - y_ref.detach().numpy())))
-    dx_err = float(np.max(np.abs(d_x.astype(np.float64) - dx_ref.numpy())))
-    dg_err = float(np.max(np.abs(d_gamma.astype(np.float64) - dgamma_ref.numpy())))
+    fwd_err = float((y_tiled.to(torch.float64) - y_ref.detach()).abs().max().item())
+    dx_err = float((d_x.to(torch.float64) - dx_ref).abs().max().item())
+    dg_err = float((d_gamma.to(torch.float64) - dgamma_ref).abs().max().item())
 
     assert fwd_err < 1e-4, f"Tiled FP32 forward err too high vs FP64: {fwd_err}"
     assert dx_err < 1e-4, f"Tiled FP32 backward d_x err too high vs FP64: {dx_err}"
     assert dg_err < 1e-4, f"Tiled FP32 backward d_gamma err too high vs FP64: {dg_err}"
 
     # Also verify exact < 1e-5 parity of raw tiled matmul against dense FP32 matmul
-    wg_f32 = wg_fp64.float().numpy()
-    raw_dot_err = float(np.max(np.abs(gate_pre - (x_norm @ wg_f32.T))))
+    wg_f32 = wg_fp64.float()
+    raw_dot_err = float((gate_pre - (x_norm @ wg_f32.t())).abs().max().item())
     assert raw_dot_err < 1e-5, f"Tiled FP32 matmul drift vs dense FP32 matmul: {raw_dot_err}"
 
     # Verify FP16 & BF16 Tensor-Core tile paths match exact cast-then-FP32-accum reference!
     for tc_mode, cast_fn in [
-        ("fp16", lambda arr: arr.astype(np.float16).astype(np.float32)),
-        ("bf16", lambda arr: torch.from_numpy(arr).to(torch.bfloat16).float().numpy()),
+        ("fp16", lambda arr: arr.to(torch.float16).float()),
+        ("bf16", lambda arr: arr.to(torch.bfloat16).float()),
     ]:
         g_tc = _cpu_simulate_tiled_int4_dot_fwd(
             x_norm, wg_q, sg, group_size=G, block_m=bm, block_n=bn, block_k=bk, dot_dtype=tc_mode
         )
-        g_tc_ref = cast_fn(x_norm) @ cast_fn(wg_f32).T
-        tc_err = float(np.max(np.abs(g_tc - g_tc_ref)))
+        g_tc_ref = cast_fn(x_norm) @ cast_fn(wg_f32).t()
+        tc_err = float((g_tc - g_tc_ref).abs().max().item())
         assert tc_err < 1e-5, f"Tiled {tc_mode} Tensor-Core dot mismatch vs reference: {tc_err}"
