@@ -1,0 +1,41 @@
+// Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Flagship Architecture 2: Hy4.1-Flash (HyV4Flash)
+// 512-Expert LatentMoE (1024-dim latent expert bottleneck) + Multi-Head Latent Attention (MLA)
+// + DeepSeek-Style Sparse Attention (DSA) + 4-Stream HyperConnections + PLE Cartridge.
+
+arch HyV4Flash<H=4096, L=48, E=512, K=8, LATENT=1024, INTER=1024, Q=iq3_s, V=128000> {
+  streams = 4
+  kv_cache = turbo3_tcq(bpc=3)
+  ple(layers=all, rank=256)
+  lora(rank=32, targets=[attn_q, attn_o, ffn_shexp])
+
+  layer l in 0..L {
+    x = ple_inject(x, dim=H)
+    x = rmsnorm(x, eps=1e-6)
+    x += mla(x, heads=32, kv_lora_rank=512, q_lora_rank=1536, head_dim=128, dsa=true, kv=turbo3_tcq(bpc=3))
+    x += latent_moe(rmsnorm(x), experts=E, topk=K, latent_dim=LATENT, inter=INTER, quant=Q, shared_expert=1, gating=sigmoid)
+       + lora(rank=32)
+  }
+
+  output = lm_head(rmsnorm(x), vocab=V)
+}
+
+schedule HyV4FlashTiered for HyV4Flash {
+  tier_budget(L1.VRAM <= 8GiB, L2.PINNED_RAM <= 32GiB, L3.NVME_DIRECT <= 64GiB)
+  pin(attention, router, norm, lora, shared_expert, kv_cache) -> L1.VRAM
+  stream(latent_moe.experts, policy=slru) -> L3.NVME_DIRECT -> L2.PINNED_RAM -> L1.VRAM
+  prefetch(layer + 1, overlap=compute, lead=2, io=io_uring_odirect)
+  cpu_split(tokens < 16) -> L2.PINNED_RAM
+  graph(decode) -> cuda_graph | metal_icb | musa_graph
+  backward(lora, router) -> triton_fused(fp32_master, muon)
+}
+
+verify HyV4FlashContract for HyV4Flash {
+  vram_budget <= 8GiB
+  ram_budget <= 32GiB
+  nvme_budget <= 64GiB
+  kv_bytes_per_token <= 16384B
+  quant_align(group_size=256)
+}

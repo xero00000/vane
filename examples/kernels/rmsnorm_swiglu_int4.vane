@@ -1,0 +1,55 @@
+// Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Flagship Kernel 1: Fused RMSNorm + Group-Wise INT4 Dequantized Matmul + SwiGLU
+// Compiles via Zero-TIM Dual Emitter to BOTH:
+//   - CUDA C++ / inline PTX (bfe.s32 + rsqrt.approx.f32 + fma.rn.f32)
+//   - Triton + PyTorch Autograd (exact forward + frozen-base QLoRA backward)
+
+kernel rmsnorm_swiglu_int4<H=256, N=128, G=32, BLOCK_N=128, EPS=1e-6>(
+  x: f32[M, H],
+  gamma: f32[H],
+  w_gate_q: int4[N, H / 2],
+  s_gate: f32[N, H / G],
+  w_up_q: int4[N, H / 2],
+  s_up: f32[N, H / G]
+) -> f32[M, N] {
+  shared s_xnorm: f32[H]
+  shared s_red: f32[32]
+
+  let inv_rms = rsqrt(reduce(sum, x * x, axis=1) / H + EPS)
+  sync()
+  s_xnorm = rmsnorm(x, gamma, eps=EPS)
+  sync()
+
+  tile k in 0..H step G {
+    let wg = dequant(w_gate_q, s_gate, group=G, codec=int4)
+    let wu = dequant(w_up_q, s_up, group=G, codec=int4)
+    let g_acc = dot(s_xnorm, wg)
+    let u_acc = dot(s_xnorm, wu)
+    let y = swiglu(g_acc, u_acc)
+  }
+
+  backward {
+    mode = frozen_base_qlora
+    match_reduction = tree_fp32
+  }
+  return y
+}
+
+schedule RMSNormSwiGLUSched for rmsnorm_swiglu_int4 {
+  pin(s_xnorm, s_red) -> L0.SMEM
+  stream(w_gate_q, w_up_q) -> L1.VRAM -> L0.REG
+  graph(decode) -> cuda_graph | metal_icb | musa_graph
+  backward(x, gamma) -> triton_fused(fp32_master)
+}
+
+verify RMSNormSwiGLUVerify for rmsnorm_swiglu_int4 {
+  no_data_race
+  bounds_safe
+  barrier_uniform
+  zero_register_spill
+  fp_error(fwd) <= 1e-3
+  fp_error(bwd) <= 1e-3
+  quant_align(group_size=32)
+}

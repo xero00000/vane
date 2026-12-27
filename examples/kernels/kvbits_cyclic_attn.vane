@@ -1,0 +1,57 @@
+// Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Flagship Kernel 2: Clean-Room Apache-2.0 KVBits Cyclic-Slice Direct Code-Space Attention
+// Mathematical formulation from arXiv:2612.40502 ("The 2KB Token"):
+//   score_t = scale * (sigma_t * z[t, S_l] . q_tilde + c_l + q . (R_t * mu_l))
+//   O       = (sum_t softmax(score)_t * sigma_t * z[t, S_l]) @ W_V
+// Zero bf16/fp16 K or V materialization in both forward and backward passes.
+
+kernel kvbits_cyclic_attn<R=4096, G_SLICE=256, B_SLICE=1280, D=64, D_V=64, BLOCK_SIZE=128>(
+  q_tilde: f32[B, Hq, G_SLICE + B_SLICE],
+  q_raw: f32[B, Hq, D],
+  mu: f32[Hq, D],
+  c_bias: f32[Hq],
+  z_packed: kvbits_int4[T, R / 2],
+  z_scale: f32[T],
+  w_v: f32[G_SLICE + B_SLICE, D_V],
+  inv_freq: f32[D / 2]
+) -> f32[B, Hq, D_V] {
+  shared s_q_tilde: f32[G_SLICE + B_SLICE]
+  shared s_z_bar: f32[G_SLICE + B_SLICE]
+
+  sync()
+  tile t in 0..T step 1 {
+    let z_t = cyclic_slice(z_packed, g=G_SLICE, b=B_SLICE, r=R)
+    let code_dot = dot(z_t, s_q_tilde)
+    let rope_dot = rope_mean_dot(q_raw, mu, inv_freq)
+    let p_t = softmax(code_dot + c_bias + rope_dot)
+    sync()
+    s_z_bar += p_t * z_t
+    sync()
+  }
+  let out = matmul(s_z_bar, w_v)
+
+  backward {
+    mode = exact_autograd
+    match_reduction = tree_fp32
+  }
+  return out
+}
+
+schedule KVBitsAttnSched for kvbits_cyclic_attn {
+  pin(s_q_tilde, s_z_bar) -> L0.SMEM
+  stream(z_packed) -> L1.VRAM -> L0.REG
+  graph(decode) -> cuda_graph | metal_icb | musa_graph
+  backward(q_tilde, q_raw, mu, w_v) -> triton_fused(fp32_master)
+}
+
+verify KVBitsAttnVerify for kvbits_cyclic_attn {
+  no_data_race
+  bounds_safe
+  barrier_uniform
+  zero_register_spill
+  fp_error(fwd) <= 1e-3
+  fp_error(bwd) <= 1e-3
+  quant_align(group_size=64)
+}

@@ -1,0 +1,53 @@
+// Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Flagship Kernel 3: Chunked KDA Channel-Wise Gated Delta-Rule Recurrence
+// Recurrence per token t:
+//   S <- diag(exp(g_t)) @ S
+//   delta_t = beta_t * (v_t - k_t^T @ S)
+//   S <- S + k_t @ delta_t^T
+//   o_t = q_t^T @ S
+// Compiles to register/SMEM-resident CUDA C++ forward + chunk-checkpointed Triton fwd+bwd.
+
+kernel kda_gated_delta<D_K=32, D_V=32, CHUNK_SIZE=16, BLOCK_SIZE=64>(
+  q: f32[B, H, T, D_K],
+  k: f32[B, H, T, D_K],
+  v: f32[B, H, T, D_V],
+  g: f32[B, H, T, D_K],
+  beta: f32[B, H, T],
+  s0: f32[B, H, D_K, D_V]
+) -> f32[B, H, T, D_V] {
+  shared s_state: f32[D_K, D_V]
+  shared s_vec: f32[D_K]
+
+  s_state = s0
+  sync()
+
+  tile c in 0..T step CHUNK_SIZE {
+    let alpha = exp(g)
+    let out = scan(delta_rule, s_state, q, k, v, alpha, beta)
+    sync()
+  }
+
+  backward {
+    mode = exact_autograd
+    match_reduction = tree_fp32
+  }
+  return out
+}
+
+schedule KDADeltaSched for kda_gated_delta {
+  pin(s_state, s_vec) -> L0.SMEM
+  stream(q, k, v, g) -> L1.VRAM -> L0.REG
+  graph(decode) -> cuda_graph | metal_icb | musa_graph
+  backward(q, k, v, g, beta, s0) -> triton_fused(fp32_master)
+}
+
+verify KDADeltaVerify for kda_gated_delta {
+  no_data_race
+  bounds_safe
+  barrier_uniform
+  zero_register_spill
+  fp_error(fwd) <= 1e-3
+  fp_error(bwd) <= 1e-3
+}

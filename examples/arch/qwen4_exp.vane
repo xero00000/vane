@@ -1,0 +1,45 @@
+// Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Flagship Architecture 1: Qwen4-Exp
+// Hybrid 7:1 KDA/GDN Recurrent + Sparse GQA Attention, 4-Stream HyperConnections,
+// 256-Expert MoE + Shared Expert, Per-Layer Embedding (PLE) Cartridge,
+// Selective mHC-LoopMoE Latent Refinement Core, and 5-Tier Consumer Multi-GPU Schedule.
+
+arch Qwen4Exp<H=4096, L=40, E=256, K=8, INTER=1024, Q=iq4_xs, V=151936> {
+  streams = 4
+  kv_cache = turbo3_tcq(bpc=3)
+  ple(layers=all, rank=256)
+  lora(rank=32, targets=[attn_q, attn_k, attn_v, attn_o, ffn_shexp])
+
+  layer l in 0..L {
+    x = ple_inject(x, dim=H)
+    x = rmsnorm(x, eps=1e-6)
+    x += (l % 8 == 7)
+      ? gqa(x, heads=32, kv_heads=8, head_dim=128, kv=turbo3_tcq(bpc=3))
+      : kda_recurrent(x, heads=32, head_dim=128, quant=cptc3_s4)
+    x += moe_ffn(rmsnorm(x), experts=E, topk=K, inter=INTER, quant=Q, shared_expert=1, gating=softmax)
+       + lora(rank=32)
+  }
+
+  loop_core(start=28, end=32, max_loops=2, gate=auto, bridge=mhc)
+  output = lm_head(rmsnorm(x), vocab=V)
+}
+
+schedule ConsumerMultiGPU for Qwen4Exp {
+  tier_budget(L1.VRAM <= 10GiB, L2.PINNED_RAM <= 32GiB, L3.NVME_DIRECT <= 128GiB)
+  pin(attention, router, norm, lora, shared_expert, kv_cache) -> L1.VRAM
+  stream(moe_ffn.experts, policy=slru) -> L3.NVME_DIRECT -> L2.PINNED_RAM -> L1.VRAM
+  prefetch(layer + 1, overlap=compute, lead=1, io=io_uring_odirect)
+  cpu_split(tokens < 16) -> L2.PINNED_RAM
+  graph(decode) -> cuda_graph | metal_icb | musa_graph
+  backward(lora, router) -> triton_fused(fp32_master, muon)
+}
+
+verify Qwen4ExpContract for Qwen4Exp {
+  vram_budget <= 10GiB
+  ram_budget <= 32GiB
+  nvme_budget <= 128GiB
+  kv_bytes_per_token <= 5120B
+  quant_align(group_size=256)
+}

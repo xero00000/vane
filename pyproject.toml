@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vane-dsl"
+version = "0.2.0"
+description = "Vane (.vane / vanec): Halide-style Sparse Streaming & GPU Kernel DSL for ESE"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+gpu = ["torch>=2.4", "triton>=3.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+vanec = "vane.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vane*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

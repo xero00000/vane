@@ -1,0 +1,41 @@
+// Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Flagship Architecture 3: Step-0 Native 2 KB/Token KVBits + mHC-LoopMoE
+// Trained natively from Token 0 with clean-room cross-layer shared INT4 KVBits (arXiv:2612.40502),
+// Selective 4-Layer mHC-LoopMoE Reasoning Core, 64-Expert MoE with Temporal-Locality Routing,
+// and Muon + QLoRA fused Triton training schedule.
+
+arch KVBitsNativeMoE<H=2048, L=24, E=64, K=4, INTER=1024, Q=iq4_xs, V=65536> {
+  streams = 2
+  kv_cache = kvbits_int4(budget=2KB, r=4096, g=256, b=1280)
+  lora(rank=32, targets=[attn_q, attn_k, attn_v, attn_o, ffn_shexp])
+
+  layer l in 0..L {
+    x = rmsnorm(x, eps=1e-6)
+    x += (l % 4 == 3)
+      ? gqa(x, heads=16, kv_heads=4, head_dim=128, kv=kvbits_int4(budget=2KB, r=4096, g=256, b=1280))
+      : kda_recurrent(x, heads=16, head_dim=128, quant=cptc3_s4)
+    x += moe_ffn(rmsnorm(x), experts=E, topk=K, inter=INTER, quant=Q, shared_expert=1, gating=softmax)
+       + lora(rank=32)
+  }
+
+  loop_core(start=16, end=20, max_loops=2, gate=auto, bridge=mhc)
+  output = lm_head(rmsnorm(x), vocab=V)
+}
+
+schedule NativeWorkstation for KVBitsNativeMoE {
+  tier_budget(L1.VRAM <= 6GiB, L2.PINNED_RAM <= 16GiB, L3.NVME_DIRECT <= 32GiB)
+  pin(attention, router, norm, lora, shared_expert, kv_cache) -> L1.VRAM
+  stream(moe_ffn.experts, policy=lfu_lru) -> L3.NVME_DIRECT -> L2.PINNED_RAM -> L1.VRAM
+  prefetch(layer + 1, overlap=compute, lead=1, io=io_uring_odirect)
+  graph(decode) -> cuda_graph | metal_icb | musa_graph
+  backward(lora, router) -> triton_fused(fp32_master, muon)
+}
+
+verify KVBitsNativeMoEContract for KVBitsNativeMoE {
+  vram_budget <= 6GiB
+  ram_budget <= 16GiB
+  kv_bytes_per_token <= 2048B
+  quant_align(group_size=256)
+}
