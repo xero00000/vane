@@ -2022,13 +2022,203 @@ def _emit_matmul_dot_triton(ssa_fn: SSAFunction, bwd: SSABackwardGraph, vc: Opti
             pre_code_lines.append(f"    tl.store(d_{a.name}_ptr + m * stride_d_{a.name}_m + h_offs, _{_var(gid)}, mask=h_mask)")
         pre_code_lines.append("")
 
-    # Emit INT4 dequantized dot Triton forward + backward helpers
-    dot_helpers = '''@triton.jit
+    # Emit tiled Tensor-Core tl.dot + small-M decode fallback INT4 dequantized dot Triton helpers
+    dot_helpers = '''def _vane_resolve_dot_dtype_code(x_dtype: torch.dtype, dot_dtype: str | None) -> int:
+    """Resolve compile-time DOT_DTYPE_CODE (0=fp32-ieee, 1=fp16, 2=bf16) for tiled tl.dot."""
+    if dot_dtype is not None:
+        key = dot_dtype.strip().lower()
+        if key in ("fp16", "float16", "half"):
+            return 1
+        if key in ("bf16", "bfloat16"):
+            return 2
+        if key in ("fp32", "float32", "ieee"):
+            return 0
+        raise ValueError(f"Unsupported dot_dtype={dot_dtype!r}; expected 'fp16', 'bf16', or 'fp32'.")
+    if x_dtype == torch.float16:
+        return 1
+    if x_dtype == torch.bfloat16:
+        return 2
+    return 0
+
+
+def _vane_select_tiled_int4_blocks(
+    M: int,
+    block_m: int = 32,
+    block_n: int = 32,
+    block_k: int = 32,
+) -> tuple[int, int, int]:
+    """Select power-of-2 Tensor-Core tile sizes (BLOCK_M >= 16, BLOCK_N >= 16, BLOCK_K >= 32)."""
+    bm = max(16, min(64, triton.next_power_of_2(max(16, min(M, int(block_m))))))
+    bn = max(16, min(64, triton.next_power_of_2(max(16, int(block_n)))))
+    bk = max(32, min(64, triton.next_power_of_2(max(32, int(block_k)))))
+    return bm, bn, bk
+
+
+@triton.jit
+def _vane_dequant_dot_tiled_fwd_kernel(
+    a_ptr, q_ptr, s_ptr, out_ptr, M, H, N,
+    stride_am, stride_ak, stride_qn, stride_qk, stride_sn, stride_sk, stride_om, stride_on,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    DOT_DTYPE_CODE: tl.constexpr,
+):
+    """Tiled Tensor-Core INT4 dequantized GEMM (Y = A @ W_deq^T, register-only nibble unpack)."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    h_bytes = H >> 1
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k_start in range(0, H, BLOCK_K):
+        offs_k = k_start + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < H
+        a_tile = tl.load(
+            a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        )
+
+        # Load packed INT4 bytes [BLOCK_N, BLOCK_K // 2] coalesced along contiguous K bytes
+        kb_offs = (k_start >> 1) + tl.arange(0, BLOCK_K // 2)
+        kb_mask = kb_offs < h_bytes
+        bq = tl.load(
+            q_ptr + offs_n[:, None] * stride_qn + kb_offs[None, :] * stride_qk,
+            mask=mask_n[:, None] & kb_mask[None, :],
+            other=0,
+        )
+        lo_u = (bq & 0xF).to(tl.int32)
+        hi_u = ((bq >> 4) & 0xF).to(tl.int32)
+        lo_q = tl.where(lo_u >= 8, lo_u - 16, lo_u).to(tl.float32)
+        hi_q = tl.where(hi_u >= 8, hi_u - 16, hi_u).to(tl.float32)
+
+        if (GROUP_SIZE >= BLOCK_K) and ((GROUP_SIZE % BLOCK_K) == 0):
+            grp_idx = k_start // GROUP_SIZE
+            sv = tl.load(
+                s_ptr + offs_n[:, None] * stride_sn + grp_idx * stride_sk,
+                mask=mask_n[:, None],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            grp_offs = (kb_offs << 1) // GROUP_SIZE
+            sv = tl.load(
+                s_ptr + offs_n[:, None] * stride_sn + grp_offs[None, :] * stride_sk,
+                mask=mask_n[:, None] & kb_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+        # Register-only interleave + transpose -> dequant_w_tile [BLOCK_K, BLOCK_N] (0 HBM weight alloc)
+        w_nk = tl.interleave(lo_q * sv, hi_q * sv)
+        dequant_w_tile = tl.trans(w_nk)
+
+        if DOT_DTYPE_CODE == 1:
+            acc = tl.dot(a_tile.to(tl.float16), dequant_w_tile.to(tl.float16), acc=acc)
+        elif DOT_DTYPE_CODE == 2:
+            acc = tl.dot(a_tile.to(tl.bfloat16), dequant_w_tile.to(tl.bfloat16), acc=acc)
+        else:
+            acc = tl.dot(
+                a_tile.to(tl.float32),
+                dequant_w_tile.to(tl.float32),
+                acc=acc,
+                input_precision="ieee",
+            )
+
+    tl.store(
+        out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+        acc,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+@triton.jit
+def _vane_dequant_dot_tiled_bwd_a_kernel(
+    go_ptr, q_ptr, s_ptr, da_ptr, M, H, N,
+    stride_gm, stride_gn, stride_qn, stride_qk, stride_sn, stride_sk, stride_dam, stride_dak,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    DOT_DTYPE_CODE: tl.constexpr,
+):
+    """Tiled Tensor-Core INT4 dequantized backward wrt activations (dA = dOut @ W_deq, register-only)."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    k_start = pid_k * BLOCK_K
+    offs_k = k_start + tl.arange(0, BLOCK_K)
+    kb_offs = (k_start >> 1) + tl.arange(0, BLOCK_K // 2)
+    mask_m = offs_m < M
+    mask_k = offs_k < H
+    kb_mask = kb_offs < (H >> 1)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
+    for n_start in range(0, N, BLOCK_N):
+        offs_n = n_start + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        go_tile = tl.load(
+            go_ptr + offs_m[:, None] * stride_gm + offs_n[None, :] * stride_gn,
+            mask=mask_m[:, None] & mask_n[None, :],
+            other=0.0,
+        )
+
+        bq = tl.load(
+            q_ptr + offs_n[:, None] * stride_qn + kb_offs[None, :] * stride_qk,
+            mask=mask_n[:, None] & kb_mask[None, :],
+            other=0,
+        )
+        lo_u = (bq & 0xF).to(tl.int32)
+        hi_u = ((bq >> 4) & 0xF).to(tl.int32)
+        lo_q = tl.where(lo_u >= 8, lo_u - 16, lo_u).to(tl.float32)
+        hi_q = tl.where(hi_u >= 8, hi_u - 16, hi_u).to(tl.float32)
+
+        if (GROUP_SIZE >= BLOCK_K) and ((GROUP_SIZE % BLOCK_K) == 0):
+            grp_idx = k_start // GROUP_SIZE
+            sv = tl.load(
+                s_ptr + offs_n[:, None] * stride_sn + grp_idx * stride_sk,
+                mask=mask_n[:, None],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            grp_offs = (kb_offs << 1) // GROUP_SIZE
+            sv = tl.load(
+                s_ptr + offs_n[:, None] * stride_sn + grp_offs[None, :] * stride_sk,
+                mask=mask_n[:, None] & kb_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+        # Unpacked tile in [BLOCK_N, BLOCK_K] feeds tl.dot directly without transpose
+        dequant_w_nk = tl.interleave(lo_q * sv, hi_q * sv)
+
+        if DOT_DTYPE_CODE == 1:
+            acc = tl.dot(go_tile.to(tl.float16), dequant_w_nk.to(tl.float16), acc=acc)
+        elif DOT_DTYPE_CODE == 2:
+            acc = tl.dot(go_tile.to(tl.bfloat16), dequant_w_nk.to(tl.bfloat16), acc=acc)
+        else:
+            acc = tl.dot(
+                go_tile.to(tl.float32),
+                dequant_w_nk.to(tl.float32),
+                acc=acc,
+                input_precision="ieee",
+            )
+
+    tl.store(
+        da_ptr + offs_m[:, None] * stride_dam + offs_k[None, :] * stride_dak,
+        acc,
+        mask=mask_m[:, None] & mask_k[None, :],
+    )
+
+
+@triton.jit
 def _vane_dequant_dot_fwd_kernel(
     a_ptr, q_ptr, s_ptr, out_ptr, M, H, N,
     stride_am, stride_qn, stride_sn, stride_om,
     GROUP_SIZE: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_H: tl.constexpr,
 ):
+    """Small-M / decode (M < 16) row-vectorized INT4 dequantized dot fallback."""
     m = tl.program_id(0)
     pid_n = tl.program_id(1)
     n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -2056,6 +2246,7 @@ def _vane_dequant_dot_bwd_a_kernel(
     stride_gm, stride_qn, stride_sn, stride_dam,
     GROUP_SIZE: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_H: tl.constexpr,
 ):
+    """Small-M / decode (M < 16) row-vectorized INT4 backward fallback."""
     m = tl.program_id(0)
     pid_h = tl.program_id(1)
     h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -2110,11 +2301,14 @@ def _vane_dequant_dot_bwd_a_kernel(
         post_bwd_lines.append(f"    tl.store(d_{n}_ptr + offs, _{_var(gid)}, mask=n_mask)")
 
     # Assemble torch.autograd.Function wrapper
-    all_args = [a.name for a in ssa_fn.args] + [pvm[p] for p in used_params]
+    tiled_kw_names = ["block_m", "block_n", "block_k", "dot_dtype"] if ssa_fn.has_quant_ops else []
+    all_args = [a.name for a in ssa_fn.args] + [pvm[p] for p in used_params] + tiled_kw_names
     primary_x = next(a for a in ssa_fn.args if a.is_tensor and a.value.layout == "elem")
     first_w_arg = input_id_to_arg[dequant_map[dot_ops[0].inputs[1]].inputs[0] if dot_ops[0].inputs[1] in dequant_map else dot_ops[0].inputs[1]]
 
     fw_body: List[str] = []
+    if ssa_fn.has_quant_ops:
+        fw_body.append(f"        dot_dtype_code = _vane_resolve_dot_dtype_code({primary_x.name}.dtype, dot_dtype)")
     for a in ssa_fn.args:
         if a.is_tensor:
             if a.dtype in ("int4", "u8"):
@@ -2134,6 +2328,9 @@ def _vane_dequant_dot_bwd_a_kernel(
         pre_call += [f"{a.name}_c.stride(0)" for a in pre_tensor_args if a.value.layout == "elem"] + ["lhs_buf.stride(0)", "BLOCK_H=BLOCK_H_PRE"]
         fw_body.append(f"        _{cname}_pre_fwd_kernel[(M,)]({', '.join(pre_call)})")
 
+    if ssa_fn.has_quant_ops:
+        fw_body.append("        BLOCK_M_T, BLOCK_N_T, BLOCK_K_T = _vane_select_tiled_int4_blocks(M, block_m, block_n, block_k)")
+        fw_body.append("        use_tiled_dot = (M >= 16) and (BLOCK_M_T >= 16) and (BLOCK_N_T >= 16) and (BLOCK_K_T >= 32) and ((H % 2) == 0)")
     fw_body.append("        BLOCK_N = 32")
     fw_body.append("        BLOCK_H_DOT = min(128, triton.next_power_of_2(max(1, H)))")
     for dop in dot_ops:
@@ -2146,8 +2343,17 @@ def _vane_dequant_dot_bwd_a_kernel(
             sn = input_id_to_arg[dq.inputs[1]].name
             grp = int(dq.attrs.get("group", 32))
             fw_body.append(f"        dot_{dn} = torch.empty((M, N), device={primary_x.name}_c.device, dtype=torch.float32)")
+            fw_body.append("        if use_tiled_dot:")
             fw_body.append(
-                f"        _vane_dequant_dot_fwd_kernel[(M, triton.cdiv(N, BLOCK_N))]("
+                f"            _vane_dequant_dot_tiled_fwd_kernel[(triton.cdiv(M, BLOCK_M_T), triton.cdiv(N, BLOCK_N_T))]("
+                f"lhs_buf, {qn}_c, {sn}_c, dot_{dn}, M, H, N, "
+                f"lhs_buf.stride(0), lhs_buf.stride(1), {qn}_c.stride(0), {qn}_c.stride(1), "
+                f"{sn}_c.stride(0), {sn}_c.stride(1), dot_{dn}.stride(0), dot_{dn}.stride(1), "
+                f"GROUP_SIZE={grp}, BLOCK_M=BLOCK_M_T, BLOCK_N=BLOCK_N_T, BLOCK_K=BLOCK_K_T, DOT_DTYPE_CODE=dot_dtype_code)"
+            )
+            fw_body.append("        else:")
+            fw_body.append(
+                f"            _vane_dequant_dot_fwd_kernel[(M, triton.cdiv(N, BLOCK_N))]("
                 f"lhs_buf, {qn}_c, {sn}_c, dot_{dn}, M, H, N, "
                 f"lhs_buf.stride(0), {qn}_c.stride(0), {sn}_c.stride(0), dot_{dn}.stride(0), "
                 f"GROUP_SIZE={grp}, BLOCK_N=BLOCK_N, BLOCK_H=BLOCK_H_DOT)"
@@ -2163,6 +2369,8 @@ def _vane_dequant_dot_bwd_a_kernel(
     saved = [f"{a.name}_c" for a in ssa_fn.args if a.is_tensor] + ["lhs_buf"] + [f"dot_{n}" for n in post_dot_names]
     fw_body.append(f"        ctx.save_for_backward({', '.join(saved)})")
     fw_body.append(f"        ctx.params = ({', '.join(pvm[p] for p in used_params)},)" if used_params else "        ctx.params = ()")
+    if ssa_fn.has_quant_ops:
+        fw_body.append("        ctx.tiled_cfg = (BLOCK_M_T, BLOCK_N_T, BLOCK_K_T, dot_dtype_code)")
     fw_body.append("        return out")
 
     # Backward wrapper
@@ -2170,6 +2378,8 @@ def _vane_dequant_dot_bwd_a_kernel(
     bw_body.append(f"        {', '.join(saved)} = ctx.saved_tensors")
     if used_params:
         bw_body.append(f"        {', '.join(pvm[p] for p in used_params)}, = ctx.params")
+    if ssa_fn.has_quant_ops:
+        bw_body.append("        BLOCK_M_T, BLOCK_N_T, BLOCK_K_T, dot_dtype_code = ctx.tiled_cfg")
     bw_body.append("        go = grad_out.contiguous().to(torch.float32)")
     bw_body.append(f"        M, H = {primary_x.name}_c.shape")
     bw_body.append(f"        N = {first_w_arg.name}_c.shape[0]")
@@ -2180,6 +2390,8 @@ def _vane_dequant_dot_bwd_a_kernel(
     bw_body.append(f"        _{cname}_post_bwd_kernel[(triton.cdiv(total_elems, 256),)]({', '.join(pb_post_call)})")
 
     bw_body.append("        d_lhs = torch.zeros((M, H), device=go.device, dtype=torch.float32)")
+    if ssa_fn.has_quant_ops:
+        bw_body.append("        use_tiled_dot = (M >= 16) and (BLOCK_M_T >= 16) and (BLOCK_N_T >= 16) and (BLOCK_K_T >= 32) and ((H % 2) == 0)")
     bw_body.append("        BLOCK_N = 32")
     bw_body.append("        BLOCK_H_DOT = min(128, triton.next_power_of_2(max(1, H)))")
     dense_w_grads: Dict[str, str] = {}
@@ -2193,8 +2405,17 @@ def _vane_dequant_dot_bwd_a_kernel(
             sn = input_id_to_arg[dq.inputs[1]].name
             grp = int(dq.attrs.get("group", 32))
             bw_body.append(f"        d_lhs_part_{dn} = torch.empty((M, H), device=go.device, dtype=torch.float32)")
+            bw_body.append("        if use_tiled_dot:")
             bw_body.append(
-                f"        _vane_dequant_dot_bwd_a_kernel[(M, triton.cdiv(H, BLOCK_H_DOT))]("
+                f"            _vane_dequant_dot_tiled_bwd_a_kernel[(triton.cdiv(M, BLOCK_M_T), triton.cdiv(H, BLOCK_K_T))]("
+                f"d_dot_{dn}, {qn}_c, {sn}_c, d_lhs_part_{dn}, M, H, N, "
+                f"d_dot_{dn}.stride(0), d_dot_{dn}.stride(1), {qn}_c.stride(0), {qn}_c.stride(1), "
+                f"{sn}_c.stride(0), {sn}_c.stride(1), d_lhs_part_{dn}.stride(0), d_lhs_part_{dn}.stride(1), "
+                f"GROUP_SIZE={grp}, BLOCK_M=BLOCK_M_T, BLOCK_N=BLOCK_N_T, BLOCK_K=BLOCK_K_T, DOT_DTYPE_CODE=dot_dtype_code)"
+            )
+            bw_body.append("        else:")
+            bw_body.append(
+                f"            _vane_dequant_dot_bwd_a_kernel[(M, triton.cdiv(H, BLOCK_H_DOT))]("
                 f"d_dot_{dn}, {qn}_c, {sn}_c, d_lhs_part_{dn}, M, H, N, "
                 f"d_dot_{dn}.stride(0), {qn}_c.stride(0), {sn}_c.stride(0), d_lhs_part_{dn}.stride(0), "
                 f"GROUP_SIZE={grp}, BLOCK_N=BLOCK_N, BLOCK_H=BLOCK_H_DOT)"
@@ -2240,18 +2461,27 @@ def _vane_dequant_dot_bwd_a_kernel(
             ret_tuple.append("None")
     for _p in used_params:
         ret_tuple.append("None")
+    for _tk in tiled_kw_names:
+        ret_tuple.append("None")
     bw_body.append(f"        return ({', '.join(ret_tuple)})")
 
     py_sig = [f"{a.name}: torch.Tensor" if a.is_tensor else f"{a.name}: float" for a in ssa_fn.args]
     for pn in used_params:
         dv = ssa_fn.scalar_params.get(pn, ssa_fn.params.get(pn, 0.0))
         py_sig.append(f"{pn}: float = {repr(float(dv))}")
+    if ssa_fn.has_quant_ops:
+        py_sig.extend([
+            "block_m: int = 32",
+            "block_n: int = 32",
+            "block_k: int = 32",
+            "dot_dtype: str | None = None",
+        ])
 
     mod_lines = [
         "# Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors",
         "# SPDX-License-Identifier: Apache-2.0",
         f'"""Auto-generated by vanec (Vane General SSA -> Zero-TIM Triton + Autograd Emitter).',
-        f"Kernel: {ssa_fn.name} (Quantized/Linear Dot Projection + Automatic Reverse-Mode AD)",
+        f"Kernel: {ssa_fn.name} (Tiled Tensor-Core Register-Only INT4 Dot + Automatic Reverse-Mode AD)",
         '"""',
         "",
         "from __future__ import annotations",
@@ -2280,10 +2510,638 @@ def _vane_dequant_dot_bwd_a_kernel(
         "",
         "",
         f"def {cname}({', '.join(py_sig)}) -> torch.Tensor:",
-        f"    return _{cname}_Fn.apply({', '.join([a.name for a in ssa_fn.args] + used_params)})",
+        f"    return _{cname}_Fn.apply({', '.join([a.name for a in ssa_fn.args] + used_params + tiled_kw_names)})",
         "",
     ]
     return "\n".join(mod_lines)
+
+
+def emit_tiled_rmsnorm_swiglu_int4_triton(
+    kern: KernelIR,
+    vc: Optional[VerifyContractIR] = None,
+) -> str:
+    """Emit tiled Tensor-Core register-only INT4 Triton + Autograd for fused RMSNorm + SwiGLU.
+
+    Dispatches:
+      - `M >= 16` (with `BLOCK_M >= 16, BLOCK_N >= 16, BLOCK_K >= 32`):
+          1. Single-pass row-parallel RMSNorm (`x_norm`, `inv_rms`)
+          2. Fused tiled `tl.dot` SwiGLU kernel loading `[BLOCK_M, BLOCK_K]` activation tiles
+             once and unpacking `[BLOCK_N, BLOCK_K // 2]` packed INT4 bytes + group scales
+             purely in registers (`dequant_wg_tile`, `dequant_wu_tile` of shape `[BLOCK_K, BLOCK_N]`,
+             ZERO global HBM transient weight materialization!), accumulating in FP32!
+          3. Matched tiled `tl.dot` frozen-base QLoRA backward (`d_xnorm = d_g @ W_gate + d_u @ W_up`).
+      - `M < 16` (e.g. decode `M = 1`): automatic masked row-vectorized decode fallback.
+    """
+    del vc
+    cname = _c_ident(kern.name)
+    group_size = int(kern.params.get("G", kern.params.get("GROUP_SIZE", 32)))
+    block_n = int(kern.params.get("BLOCK_N", kern.params.get("BLOCK_SIZE", 32)))
+    eps = float(kern.params.get("EPS", 1e-6))
+    decode_block_n = min(32, max(16, block_n))
+    default_block_n = max(16, min(64, 1 << (max(16, min(64, block_n)) - 1).bit_length()))
+
+    return f'''# Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Auto-generated by vanec (Vane Tiled Tensor-Core Register-Only INT4 Triton + Autograd Emitter).
+
+Kernel: {kern.name}
+Default GROUP_SIZE={group_size}, EPS={eps}
+Provides:
+  - Tiled Tensor-Core `tl.dot` fused RMSNorm + register-only INT4 Gate/Up + SwiGLU for `M >= 16`
+    (ZERO global HBM transient weight dequantization buffer allocation!)
+  - Automatic masked row-vectorized decode fallback for small `M < 16` (e.g. `M = 1`)
+  - Exact frozen-base QLoRA reverse-mode Triton backward (`d_x`, `d_gamma`) via `torch.autograd.Function`.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+VANE_KERNEL_NAME = "{kern.name}"
+VANE_DEFAULT_GROUP_SIZE = {group_size}
+VANE_DEFAULT_EPS = {eps}
+VANE_TILED_INT4_ENABLED = True
+
+
+def _vane_resolve_dot_dtype_code(x_dtype: torch.dtype, dot_dtype: str | None) -> int:
+    """Resolve compile-time DOT_DTYPE_CODE (0=fp32-ieee, 1=fp16, 2=bf16) for tiled tl.dot."""
+    if dot_dtype is not None:
+        key = dot_dtype.strip().lower()
+        if key in ("fp16", "float16", "half"):
+            return 1
+        if key in ("bf16", "bfloat16"):
+            return 2
+        if key in ("fp32", "float32", "ieee"):
+            return 0
+        raise ValueError(f"Unsupported dot_dtype={{dot_dtype!r}}; expected 'fp16', 'bf16', or 'fp32'.")
+    if x_dtype == torch.float16:
+        return 1
+    if x_dtype == torch.bfloat16:
+        return 2
+    return 0
+
+
+def _vane_select_tiled_blocks(
+    M: int,
+    block_m: int = 32,
+    block_n: int = {default_block_n},
+    block_k: int = 32,
+) -> tuple[int, int, int]:
+    """Select power-of-2 Tensor-Core tile sizes (BLOCK_M >= 16, BLOCK_N >= 16, BLOCK_K >= 32)."""
+    bm = max(16, min(64, triton.next_power_of_2(max(16, min(M, int(block_m))))))
+    bn = max(16, min(64, triton.next_power_of_2(max(16, int(block_n)))))
+    bk = max(32, min(64, triton.next_power_of_2(max(32, int(block_k)))))
+    return bm, bn, bk
+
+
+@triton.jit
+def _{cname}_rmsnorm_fwd_kernel(
+    x_ptr,
+    gamma_ptr,
+    xnorm_ptr,
+    inv_rms_ptr,
+    H,
+    stride_xm,
+    stride_xnm,
+    EPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Single-pass row-parallel FP32 RMSNorm feeding the tiled INT4 SwiGLU kernel."""
+    m = tl.program_id(0)
+    ss = 0.0
+    for h_start in range(0, H, BLOCK_H):
+        h_offs = h_start + tl.arange(0, BLOCK_H)
+        h_mask = h_offs < H
+        xv = tl.load(x_ptr + m * stride_xm + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        ss += tl.sum(xv * xv, axis=0)
+    inv_rms = tl.rsqrt(ss / H + EPS)
+    tl.store(inv_rms_ptr + m, inv_rms)
+    for h_start in range(0, H, BLOCK_H):
+        h_offs = h_start + tl.arange(0, BLOCK_H)
+        h_mask = h_offs < H
+        xv = tl.load(x_ptr + m * stride_xm + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        gv = tl.load(gamma_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        tl.store(xnorm_ptr + m * stride_xnm + h_offs, xv * inv_rms * gv, mask=h_mask)
+
+
+@triton.jit
+def _{cname}_tiled_fwd_kernel(
+    xnorm_ptr,
+    wg_ptr,
+    sg_ptr,
+    wu_ptr,
+    su_ptr,
+    out_ptr,
+    gate_pre_ptr,
+    up_pre_ptr,
+    M,
+    H,
+    N,
+    stride_am,
+    stride_ak,
+    stride_wgn,
+    stride_wgk,
+    stride_sgn,
+    stride_sgk,
+    stride_wun,
+    stride_wuk,
+    stride_sun,
+    stride_suk,
+    stride_om,
+    stride_on,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    DOT_DTYPE_CODE: tl.constexpr,
+):
+    """Tiled Tensor-Core `tl.dot` fused Gate/Up register-only INT4 unpack + SwiGLU."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    h_bytes = H >> 1
+
+    acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k_start in range(0, H, BLOCK_K):
+        offs_k = k_start + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < H
+        # Load [BLOCK_M, BLOCK_K] normalized activation tile ONCE and reuse for Gate + Up
+        a_tile = tl.load(
+            xnorm_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        )
+
+        kb_offs = (k_start >> 1) + tl.arange(0, BLOCK_K // 2)
+        kb_mask = kb_offs < h_bytes
+        w_mask = mask_n[:, None] & kb_mask[None, :]
+
+        # --- Gate projection: register-only INT4 unpack -> [BLOCK_K, BLOCK_N] ---
+        bg = tl.load(
+            wg_ptr + offs_n[:, None] * stride_wgn + kb_offs[None, :] * stride_wgk,
+            mask=w_mask,
+            other=0,
+        )
+        lo_gu = (bg & 0xF).to(tl.int32)
+        hi_gu = ((bg >> 4) & 0xF).to(tl.int32)
+        lo_gq = tl.where(lo_gu >= 8, lo_gu - 16, lo_gu).to(tl.float32)
+        hi_gq = tl.where(hi_gu >= 8, hi_gu - 16, hi_gu).to(tl.float32)
+
+        # --- Up projection: register-only INT4 unpack -> [BLOCK_K, BLOCK_N] ---
+        bu = tl.load(
+            wu_ptr + offs_n[:, None] * stride_wun + kb_offs[None, :] * stride_wuk,
+            mask=w_mask,
+            other=0,
+        )
+        lo_uu = (bu & 0xF).to(tl.int32)
+        hi_uu = ((bu >> 4) & 0xF).to(tl.int32)
+        lo_uq = tl.where(lo_uu >= 8, lo_uu - 16, lo_uu).to(tl.float32)
+        hi_uq = tl.where(hi_uu >= 8, hi_uu - 16, hi_uu).to(tl.float32)
+
+        if (GROUP_SIZE >= BLOCK_K) and ((GROUP_SIZE % BLOCK_K) == 0):
+            grp_idx = k_start // GROUP_SIZE
+            sg = tl.load(
+                sg_ptr + offs_n[:, None] * stride_sgn + grp_idx * stride_sgk,
+                mask=mask_n[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            su = tl.load(
+                su_ptr + offs_n[:, None] * stride_sun + grp_idx * stride_suk,
+                mask=mask_n[:, None],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            grp_offs = (kb_offs << 1) // GROUP_SIZE
+            sg = tl.load(
+                sg_ptr + offs_n[:, None] * stride_sgn + grp_offs[None, :] * stride_sgk,
+                mask=w_mask,
+                other=0.0,
+            ).to(tl.float32)
+            su = tl.load(
+                su_ptr + offs_n[:, None] * stride_sun + grp_offs[None, :] * stride_suk,
+                mask=w_mask,
+                other=0.0,
+            ).to(tl.float32)
+
+        dequant_wg_tile = tl.trans(tl.interleave(lo_gq * sg, hi_gq * sg))
+        dequant_wu_tile = tl.trans(tl.interleave(lo_uq * su, hi_uq * su))
+
+        if DOT_DTYPE_CODE == 1:
+            a_tc = a_tile.to(tl.float16)
+            acc_g = tl.dot(a_tc, dequant_wg_tile.to(tl.float16), acc=acc_g)
+            acc_u = tl.dot(a_tc, dequant_wu_tile.to(tl.float16), acc=acc_u)
+        elif DOT_DTYPE_CODE == 2:
+            a_tc = a_tile.to(tl.bfloat16)
+            acc_g = tl.dot(a_tc, dequant_wg_tile.to(tl.bfloat16), acc=acc_g)
+            acc_u = tl.dot(a_tc, dequant_wu_tile.to(tl.bfloat16), acc=acc_u)
+        else:
+            a_tc = a_tile.to(tl.float32)
+            acc_g = tl.dot(a_tc, dequant_wg_tile.to(tl.float32), acc=acc_g, input_precision="ieee")
+            acc_u = tl.dot(a_tc, dequant_wu_tile.to(tl.float32), acc=acc_u, input_precision="ieee")
+
+    sig = tl.sigmoid(acc_g)
+    out = (acc_g * sig) * acc_u
+    out_mask = mask_m[:, None] & mask_n[None, :]
+    out_offs = offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
+    tl.store(out_ptr + out_offs, out, mask=out_mask)
+    tl.store(gate_pre_ptr + out_offs, acc_g, mask=out_mask)
+    tl.store(up_pre_ptr + out_offs, acc_u, mask=out_mask)
+
+
+@triton.jit
+def _{cname}_tiled_bwd_dxnorm_kernel(
+    dg_ptr,
+    du_ptr,
+    wg_ptr,
+    sg_ptr,
+    wu_ptr,
+    su_ptr,
+    dxn_ptr,
+    M,
+    H,
+    N,
+    stride_dm,
+    stride_dn,
+    stride_wgn,
+    stride_wgk,
+    stride_sgn,
+    stride_sgk,
+    stride_wun,
+    stride_wuk,
+    stride_sun,
+    stride_suk,
+    stride_xm,
+    stride_xk,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    DOT_DTYPE_CODE: tl.constexpr,
+):
+    """Tiled Tensor-Core `tl.dot` frozen-base INT4 backward: d_xnorm = d_g @ W_gate + d_u @ W_up."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    k_start = pid_k * BLOCK_K
+    offs_k = k_start + tl.arange(0, BLOCK_K)
+    kb_offs = (k_start >> 1) + tl.arange(0, BLOCK_K // 2)
+    mask_m = offs_m < M
+    mask_k = offs_k < H
+    kb_mask = kb_offs < (H >> 1)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
+    for n_start in range(0, N, BLOCK_N):
+        offs_n = n_start + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        d_mask = mask_m[:, None] & mask_n[None, :]
+        w_mask = mask_n[:, None] & kb_mask[None, :]
+
+        dg_tile = tl.load(
+            dg_ptr + offs_m[:, None] * stride_dm + offs_n[None, :] * stride_dn,
+            mask=d_mask,
+            other=0.0,
+        )
+        du_tile = tl.load(
+            du_ptr + offs_m[:, None] * stride_dm + offs_n[None, :] * stride_dn,
+            mask=d_mask,
+            other=0.0,
+        )
+
+        bg = tl.load(
+            wg_ptr + offs_n[:, None] * stride_wgn + kb_offs[None, :] * stride_wgk,
+            mask=w_mask,
+            other=0,
+        )
+        lo_gu = (bg & 0xF).to(tl.int32)
+        hi_gu = ((bg >> 4) & 0xF).to(tl.int32)
+        lo_gq = tl.where(lo_gu >= 8, lo_gu - 16, lo_gu).to(tl.float32)
+        hi_gq = tl.where(hi_gu >= 8, hi_gu - 16, hi_gu).to(tl.float32)
+
+        bu = tl.load(
+            wu_ptr + offs_n[:, None] * stride_wun + kb_offs[None, :] * stride_wuk,
+            mask=w_mask,
+            other=0,
+        )
+        lo_uu = (bu & 0xF).to(tl.int32)
+        hi_uu = ((bu >> 4) & 0xF).to(tl.int32)
+        lo_uq = tl.where(lo_uu >= 8, lo_uu - 16, lo_uu).to(tl.float32)
+        hi_uq = tl.where(hi_uu >= 8, hi_uu - 16, hi_uu).to(tl.float32)
+
+        if (GROUP_SIZE >= BLOCK_K) and ((GROUP_SIZE % BLOCK_K) == 0):
+            grp_idx = k_start // GROUP_SIZE
+            sg = tl.load(
+                sg_ptr + offs_n[:, None] * stride_sgn + grp_idx * stride_sgk,
+                mask=mask_n[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            su = tl.load(
+                su_ptr + offs_n[:, None] * stride_sun + grp_idx * stride_suk,
+                mask=mask_n[:, None],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            grp_offs = (kb_offs << 1) // GROUP_SIZE
+            sg = tl.load(
+                sg_ptr + offs_n[:, None] * stride_sgn + grp_offs[None, :] * stride_sgk,
+                mask=w_mask,
+                other=0.0,
+            ).to(tl.float32)
+            su = tl.load(
+                su_ptr + offs_n[:, None] * stride_sun + grp_offs[None, :] * stride_suk,
+                mask=w_mask,
+                other=0.0,
+            ).to(tl.float32)
+
+        wg_nk = tl.interleave(lo_gq * sg, hi_gq * sg)
+        wu_nk = tl.interleave(lo_uq * su, hi_uq * su)
+
+        if DOT_DTYPE_CODE == 1:
+            acc = tl.dot(dg_tile.to(tl.float16), wg_nk.to(tl.float16), acc=acc)
+            acc = tl.dot(du_tile.to(tl.float16), wu_nk.to(tl.float16), acc=acc)
+        elif DOT_DTYPE_CODE == 2:
+            acc = tl.dot(dg_tile.to(tl.bfloat16), wg_nk.to(tl.bfloat16), acc=acc)
+            acc = tl.dot(du_tile.to(tl.bfloat16), wu_nk.to(tl.bfloat16), acc=acc)
+        else:
+            acc = tl.dot(dg_tile.to(tl.float32), wg_nk.to(tl.float32), acc=acc, input_precision="ieee")
+            acc = tl.dot(du_tile.to(tl.float32), wu_nk.to(tl.float32), acc=acc, input_precision="ieee")
+
+    tl.store(
+        dxn_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
+        acc,
+        mask=mask_m[:, None] & mask_k[None, :],
+    )
+
+
+@triton.jit
+def _{cname}_fwd_kernel(
+    x_ptr,
+    gamma_ptr,
+    wg_ptr,
+    sg_ptr,
+    wu_ptr,
+    su_ptr,
+    out_ptr,
+    inv_rms_ptr,
+    gate_pre_ptr,
+    up_pre_ptr,
+    M,
+    H,
+    N,
+    stride_xm,
+    stride_wgn,
+    stride_sgn,
+    stride_wun,
+    stride_sun,
+    stride_om,
+    GROUP_SIZE: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Small-M / decode (M < 16) fused RMSNorm + register-only INT4 SwiGLU fallback."""
+    m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < N
+
+    ss = 0.0
+    for h_start in range(0, H, BLOCK_H):
+        h_offs = h_start + tl.arange(0, BLOCK_H)
+        h_mask = h_offs < H
+        xv = tl.load(x_ptr + m * stride_xm + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        ss += tl.sum(xv * xv, axis=0)
+    inv_rms = tl.rsqrt(ss / H + EPS)
+    if pid_n == 0:
+        tl.store(inv_rms_ptr + m, inv_rms)
+
+    acc_g = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    acc_u = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for h_start in range(0, H, BLOCK_H):
+        h_offs = h_start + tl.arange(0, BLOCK_H)
+        h_mask = h_offs < H
+        xv = tl.load(x_ptr + m * stride_xm + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        gv = tl.load(gamma_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        x_norm = xv * inv_rms * gv
+
+        byte_offs = h_offs >> 1
+        is_hi = h_offs & 1
+        grp_offs = h_offs // GROUP_SIZE
+        mask_2d = n_mask[:, None] & h_mask[None, :]
+
+        bg = tl.load(wg_ptr + n_offs[:, None] * stride_wgn + byte_offs[None, :], mask=mask_2d, other=0)
+        nib_g = tl.where(is_hi[None, :] == 0, bg & 0xF, (bg >> 4) & 0xF).to(tl.int32)
+        qg = tl.where(nib_g >= 8, nib_g - 16, nib_g).to(tl.float32)
+        sg = tl.load(sg_ptr + n_offs[:, None] * stride_sgn + grp_offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        acc_g += tl.sum((qg * sg) * x_norm[None, :], axis=1)
+
+        bu = tl.load(wu_ptr + n_offs[:, None] * stride_wun + byte_offs[None, :], mask=mask_2d, other=0)
+        nib_u = tl.where(is_hi[None, :] == 0, bu & 0xF, (bu >> 4) & 0xF).to(tl.int32)
+        qu = tl.where(nib_u >= 8, nib_u - 16, nib_u).to(tl.float32)
+        su = tl.load(su_ptr + n_offs[:, None] * stride_sun + grp_offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        acc_u += tl.sum((qu * su) * x_norm[None, :], axis=1)
+
+    sig = tl.sigmoid(acc_g)
+    out = (acc_g * sig) * acc_u
+    tl.store(out_ptr + m * stride_om + n_offs, out, mask=n_mask)
+    tl.store(gate_pre_ptr + m * stride_om + n_offs, acc_g, mask=n_mask)
+    tl.store(up_pre_ptr + m * stride_om + n_offs, acc_u, mask=n_mask)
+
+
+@triton.jit
+def _{cname}_bwd_dxnorm_kernel(
+    dg_ptr,
+    du_ptr,
+    wg_ptr,
+    sg_ptr,
+    wu_ptr,
+    su_ptr,
+    dxn_ptr,
+    M,
+    H,
+    N,
+    stride_dm,
+    stride_wgn,
+    stride_sgn,
+    stride_wun,
+    stride_sun,
+    stride_xm,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Small-M / decode (M < 16) row-vectorized INT4 backward fallback."""
+    m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < H
+    byte_offs = h_offs >> 1
+    is_hi = h_offs & 1
+    grp_offs = h_offs // GROUP_SIZE
+
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for n_start in range(0, N, BLOCK_N):
+        n_offs = n_start + tl.arange(0, BLOCK_N)
+        n_mask = n_offs < N
+        mask_2d = n_mask[:, None] & h_mask[None, :]
+
+        dg = tl.load(dg_ptr + m * stride_dm + n_offs, mask=n_mask, other=0.0).to(tl.float32)
+        du = tl.load(du_ptr + m * stride_dm + n_offs, mask=n_mask, other=0.0).to(tl.float32)
+
+        bg = tl.load(wg_ptr + n_offs[:, None] * stride_wgn + byte_offs[None, :], mask=mask_2d, other=0)
+        nib_g = tl.where(is_hi[None, :] == 0, bg & 0xF, (bg >> 4) & 0xF).to(tl.int32)
+        qg = tl.where(nib_g >= 8, nib_g - 16, nib_g).to(tl.float32)
+        sg = tl.load(sg_ptr + n_offs[:, None] * stride_sgn + grp_offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+
+        bu = tl.load(wu_ptr + n_offs[:, None] * stride_wun + byte_offs[None, :], mask=mask_2d, other=0)
+        nib_u = tl.where(is_hi[None, :] == 0, bu & 0xF, (bu >> 4) & 0xF).to(tl.int32)
+        qu = tl.where(nib_u >= 8, nib_u - 16, nib_u).to(tl.float32)
+        su = tl.load(su_ptr + n_offs[:, None] * stride_sun + grp_offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+
+        acc += tl.sum(dg[:, None] * (qg * sg) + du[:, None] * (qu * su), axis=0)
+
+    tl.store(dxn_ptr + m * stride_xm + h_offs, acc, mask=h_mask)
+
+
+class _{cname}_Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, gamma, w_gate_q, s_gate, w_up_q, s_up, group_size, eps, block_m, block_n, block_k, dot_dtype):
+        dot_dtype_code = _vane_resolve_dot_dtype_code(x.dtype, dot_dtype)
+        x_c = x.contiguous().to(torch.float32)
+        gamma_c = gamma.contiguous().to(torch.float32)
+        wg_c = w_gate_q.contiguous()
+        sg_c = s_gate.contiguous().to(torch.float32)
+        wu_c = w_up_q.contiguous()
+        su_c = s_up.contiguous().to(torch.float32)
+
+        M, H = x_c.shape
+        N = wg_c.shape[0]
+        assert H % group_size == 0 and H % 2 == 0, f"H={{H}} must align to group_size={{group_size}}"
+
+        out = torch.empty((M, N), device=x_c.device, dtype=torch.float32)
+        inv_rms = torch.empty((M,), device=x_c.device, dtype=torch.float32)
+        gate_pre = torch.empty((M, N), device=x_c.device, dtype=torch.float32)
+        up_pre = torch.empty((M, N), device=x_c.device, dtype=torch.float32)
+
+        bm, bn, bk = _vane_select_tiled_blocks(M, block_m, block_n, block_k)
+        use_tiled = (M >= 16) and (bm >= 16) and (bn >= 16) and (bk >= 32)
+        if use_tiled:
+            x_norm = torch.empty((M, H), device=x_c.device, dtype=torch.float32)
+            block_h_norm = min(1024, triton.next_power_of_2(max(1, H)))
+            _{cname}_rmsnorm_fwd_kernel[(M,)](
+                x_c, gamma_c, x_norm, inv_rms, H,
+                x_c.stride(0), x_norm.stride(0),
+                EPS=eps, BLOCK_H=block_h_norm,
+            )
+            grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
+            _{cname}_tiled_fwd_kernel[grid](
+                x_norm, wg_c, sg_c, wu_c, su_c,
+                out, gate_pre, up_pre,
+                M, H, N,
+                x_norm.stride(0), x_norm.stride(1),
+                wg_c.stride(0), wg_c.stride(1),
+                sg_c.stride(0), sg_c.stride(1),
+                wu_c.stride(0), wu_c.stride(1),
+                su_c.stride(0), su_c.stride(1),
+                out.stride(0), out.stride(1),
+                GROUP_SIZE=group_size,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                BLOCK_K=bk,
+                DOT_DTYPE_CODE=dot_dtype_code,
+            )
+        else:
+            BLOCK_N = {decode_block_n}
+            BLOCK_H = min(128, triton.next_power_of_2(H))
+            grid = (M, triton.cdiv(N, BLOCK_N))
+            _{cname}_fwd_kernel[grid](
+                x_c, gamma_c, wg_c, sg_c, wu_c, su_c,
+                out, inv_rms, gate_pre, up_pre,
+                M, H, N,
+                x_c.stride(0), wg_c.stride(0), sg_c.stride(0),
+                wu_c.stride(0), su_c.stride(0), out.stride(0),
+                GROUP_SIZE=group_size, EPS=eps, BLOCK_N=BLOCK_N, BLOCK_H=BLOCK_H,
+            )
+        ctx.save_for_backward(x_c, gamma_c, wg_c, sg_c, wu_c, su_c, inv_rms, gate_pre, up_pre)
+        ctx.meta = (group_size, bm, bn, bk, dot_dtype_code)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x_c, gamma_c, wg_c, sg_c, wu_c, su_c, inv_rms, gate_pre, up_pre = ctx.saved_tensors
+        group_size, bm, bn, bk, dot_dtype_code = ctx.meta
+        go = grad_out.contiguous().to(torch.float32)
+        M, H = x_c.shape
+        N = wg_c.shape[0]
+
+        sig = torch.sigmoid(gate_pre)
+        d_u = (go * (gate_pre * sig)).contiguous()
+        d_g = (go * up_pre * sig * (1.0 + gate_pre * (1.0 - sig))).contiguous()
+
+        d_xnorm = torch.empty((M, H), device=x_c.device, dtype=torch.float32)
+        use_tiled = (M >= 16) and (bm >= 16) and (bn >= 16) and (bk >= 32)
+        if use_tiled:
+            grid = (triton.cdiv(M, bm), triton.cdiv(H, bk))
+            _{cname}_tiled_bwd_dxnorm_kernel[grid](
+                d_g, d_u, wg_c, sg_c, wu_c, su_c, d_xnorm,
+                M, H, N,
+                d_g.stride(0), d_g.stride(1),
+                wg_c.stride(0), wg_c.stride(1),
+                sg_c.stride(0), sg_c.stride(1),
+                wu_c.stride(0), wu_c.stride(1),
+                su_c.stride(0), su_c.stride(1),
+                d_xnorm.stride(0), d_xnorm.stride(1),
+                GROUP_SIZE=group_size,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                BLOCK_K=bk,
+                DOT_DTYPE_CODE=dot_dtype_code,
+            )
+        else:
+            BLOCK_N = 32
+            BLOCK_H = min(128, triton.next_power_of_2(H))
+            grid = (M, triton.cdiv(H, BLOCK_H))
+            _{cname}_bwd_dxnorm_kernel[grid](
+                d_g, d_u, wg_c, sg_c, wu_c, su_c, d_xnorm,
+                M, H, N,
+                d_g.stride(0), wg_c.stride(0), sg_c.stride(0),
+                wu_c.stride(0), su_c.stride(0), d_xnorm.stride(0),
+                GROUP_SIZE=group_size, BLOCK_N=BLOCK_N, BLOCK_H=BLOCK_H,
+            )
+
+        # Exact RMSNorm backward wrt x and gamma
+        inv_r = inv_rms[:, None]
+        d_gamma = torch.sum(d_xnorm * (x_c * inv_r), dim=0)
+        a = d_xnorm * gamma_c[None, :]
+        dot_ax = torch.sum(a * x_c, dim=1, keepdim=True)
+        d_x = inv_r * a - (inv_r * inv_r * inv_r / float(H)) * dot_ax * x_c
+        return d_x, d_gamma, None, None, None, None, None, None, None, None, None, None
+
+
+def {cname}(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    w_gate_q: torch.Tensor,
+    s_gate: torch.Tensor,
+    w_up_q: torch.Tensor,
+    s_up: torch.Tensor,
+    group_size: int = VANE_DEFAULT_GROUP_SIZE,
+    eps: float = VANE_DEFAULT_EPS,
+    block_m: int = 32,
+    block_n: int = {default_block_n},
+    block_k: int = 32,
+    dot_dtype: str | None = None,
+) -> torch.Tensor:
+    return _{cname}_Fn.apply(
+        x, gamma, w_gate_q, s_gate, w_up_q, s_up, group_size, eps, block_m, block_n, block_k, dot_dtype
+    )
+'''
 
 
 def emit_general_triton(
