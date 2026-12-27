@@ -1,0 +1,83 @@
+# Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Vane CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-cli:
+    name: Compiler, Multi-Target AVX2 & CLI Tests (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Vane editable package, pytest & CPU PyTorch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Check all example .vane files with vanec check
+        run: |
+          for f in examples/arch/*.vane examples/kernels/*.vane; do
+            echo "=== vanec check $f ==="
+            vanec check "$f"
+          done
+
+      - name: Compile examples across ese-cpp, musa, metal, and cpu-avx targets
+        run: |
+          mkdir -p /tmp/vane_ci_out
+          for f in examples/arch/*.vane; do
+            vanec compile "$f" --target ese-cpp -o /tmp/vane_ci_out
+          done
+          for f in examples/kernels/*.vane; do
+            vanec compile "$f" --target musa -o /tmp/vane_ci_out
+            vanec compile "$f" --target metal -o /tmp/vane_ci_out
+            vanec compile "$f" --target cpu-avx -o /tmp/vane_ci_out
+          done
+
+      - name: Run CPU, compiler, AVX2 compilation & CMake staging test suite
+        run: |
+          pytest -k "not gpu" -v
+
+  lean4-proofs:
+    name: Lean 4 / Lachesis Formal Proofs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Vane editable package & pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Install Lean 4 toolchain via elan
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Lean 4 & Lake toolchain
+        run: |
+          lean --version
+          lake --version
+
+      - name: Machine-check all Vane kernel proofs in Lean 4 and Lake
+        run: |
+          pytest tests/test_lachesis_lean.py tests/test_lean4_live_proofs.py -v

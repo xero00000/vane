@@ -330,7 +330,8 @@ _ARCH_BUILTINS = {
 }
 
 _KERNEL_BUILTINS = {
-    "rmsnorm", "swiglu", "silu", "sigmoid", "exp", "rsqrt", "sqrt", "max", "min", "sum",
+    "rmsnorm", "layernorm", "swiglu", "geglu", "silu", "gelu", "relu", "tanh", "sigmoid",
+    "exp", "log", "abs", "rsqrt", "sqrt", "pow", "clamp", "where", "max", "min", "sum", "mean",
     "reduce", "scan", "dequant", "dot", "matmul", "softmax", "rope_mean_dot", "cyclic_slice",
     "outer", "norm_frob", "cos", "sin", "delta_rule", "prefix_sum", "sync",
     "exact_autograd", "frozen_base_qlora", "bcjr_soft_trellis", "tree_fp32",
@@ -567,11 +568,17 @@ def _infer_kernel_kind(name: str, ops: List[KernelOpIR], arg_types: List[TensorP
     low = name.lower()
     op_kinds = {o.kind for o in ops}
     dtypes = {a.dtype for a in arg_types}
+    arg_names = {a.name for a in arg_types}
     if "kvbits" in low or "cyclic_slice" in op_kinds or "kvbits_int4" in dtypes:
         return "kvbits_cyclic_attn"
-    if "kda" in low or "delta" in low or "scan" in op_kinds:
+    if "kda" in low or ("delta" in low and "scan" in op_kinds) or "scan" in op_kinds:
         return "kda_gated_delta"
-    if ("rmsnorm" in low or "swiglu" in low) or ("rmsnorm" in op_kinds and "swiglu" in op_kinds):
+    if low == "rmsnorm_swiglu_int4" or (
+        "rmsnorm" in op_kinds
+        and "swiglu" in op_kinds
+        and "dequant" in op_kinds
+        and {"w_gate_q", "w_up_q"}.issubset(arg_names)
+    ):
         return "rmsnorm_swiglu_int4"
     return "generic"
 

@@ -5,14 +5,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
-from typing import List, Optional
+from decimal import Decimal, ROUND_FLOOR
+from typing import List, Optional, Tuple
 
 from ..ir import KernelIR, VerifyContractIR
 from ..ptx_audit import PTXAuditReport
+from .lean_runner import STANDALONE_PRELUDE_LEAN, check_lean_source
+
+IEEE754_FP32_INV_U = 1 << 24  # 16777216 = 2^24 (u = 2^-24)
+DEFAULT_EPS_SCALE = 10**12
 
 
 @dataclass
@@ -23,18 +24,54 @@ class LeanVerifyArtifact:
     lean_checked: bool
     lean_output: str
     audit: PTXAuditReport
+    standalone: bool = True
+    lean_version: str = ""
+    has_sorry: bool = False
+    elapsed_sec: float = 0.0
 
 
 def _lean_ident(name: str) -> str:
-    return "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in name)
+    ident = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in name)
+    if not ident:
+        return "kernel"
+    if ident[0].isdigit():
+        return f"k_{ident}"
+    return ident
 
 
-def _higham_gamma_expr(n_terms: int) -> tuple[str, float]:
-    """IEEE-754 FP32 unit roundoff u = 2^-24; Higham gamma_n = n*u / (1 - n*u)."""
+def _higham_gamma_exact(
+    n_terms: int,
+    eps_fwd: float,
+    eps_bwd: float,
+) -> Tuple[int, int, int, float]:
+    """
+    Compute exact integer-scaled IEEE-754 FP32 Higham gamma_n contract parameters.
+
+    With unit roundoff u = 2^-24 = 1 / 16777216:
+        gamma_n = n * u / (1 - n * u) = n / (2^24 - n)
+    For an integer scaling factor `scale`, we floor-scale `eps_fwd` and `eps_bwd`
+    conservatively so proving `n * scale <= eps_scaled * (2^24 - n)` in Lean 4's
+    kernel strictly implies `gamma_n <= eps`.
+
+    Returns `(eps_scale, eps_fwd_scaled, eps_bwd_scaled, gamma_float_preview)`.
+    """
+    n_safe = max(1, int(n_terms))
+    min_pos_eps = min(e for e in (eps_fwd, eps_bwd) if e > 0.0) if (eps_fwd > 0.0 or eps_bwd > 0.0) else 1e-3
+    eps_scale = DEFAULT_EPS_SCALE if min_pos_eps >= 1e-9 else 10**18
+
+    def _floor_scale(val: float) -> int:
+        if val <= 0.0:
+            return 0
+        scaled = Decimal(str(val)) * Decimal(eps_scale)
+        return int(scaled.to_integral_value(rounding=ROUND_FLOOR))
+
+    eps_fwd_scaled = _floor_scale(eps_fwd)
+    eps_bwd_scaled = _floor_scale(eps_bwd)
+
     u = 2.0 ** -24
-    nu = n_terms * u
-    val = nu / max(1e-12, 1.0 - nu)
-    return f"({n_terms} : Float) * (2.0 ^ (-24 : Int)) / (1.0 - ({n_terms} : Float) * (2.0 ^ (-24 : Int)))", val
+    nu = n_safe * u
+    gamma_val = nu / max(1e-12, 1.0 - nu)
+    return eps_scale, eps_fwd_scaled, eps_bwd_scaled, gamma_val
 
 
 def emit_lachesis_lean(
@@ -48,23 +85,34 @@ def emit_lachesis_lean(
     mod_ns = f"Vane.Lachesis.{kname}"
 
     # Extract concrete compile-time kernel parameters for arithmetic proofs
-    block_dim = int(kern.params.get("BLOCK_SIZE", kern.params.get("BLOCK_N", kern.params.get("D_V", 128))))
-    h_dim = int(kern.params.get("H", kern.params.get("R", kern.params.get("D_K", 256))))
-    group_size = int(kern.params.get("G", kern.params.get("GROUP_SIZE", kern.params.get("G_SLICE", 32))))
+    block_dim = max(1, int(kern.params.get("BLOCK_SIZE", kern.params.get("BLOCK_N", kern.params.get("D_V", 128)))))
+    h_dim = max(1, int(kern.params.get("H", kern.params.get("R", kern.params.get("D_K", 256)))))
+    group_size = max(1, int(kern.params.get("G", kern.params.get("GROUP_SIZE", kern.params.get("G_SLICE", 32)))))
     if vc and vc.quant_align_group:
-        group_size = vc.quant_align_group[0]
+        group_size = max(1, int(vc.quant_align_group[0]))
 
-    smem_bytes = audit.shared_bytes
-    if smem_bytes == 0:
-        for sb in kern.shared_bufs:
-            if sb.bytes_size:
-                smem_bytes += sb.bytes_size
+    # Lay out CTA shared-memory regions on 16-byte aligned boundaries
+    smem_cursor = 0
+    region_decls: List[Tuple[str, str, int, int]] = []
+    for sb in kern.shared_bufs:
+        bsize = ((sb.bytes_size or 256) + 15) // 16 * 16
+        rname = f"smem_{_lean_ident(sb.name)}"
+        region_decls.append((rname, sb.name, smem_cursor, bsize))
+        smem_cursor += bsize
+    if not region_decls:
+        region_decls = [
+            ("smem_tile_a", "tile_a", 0, 512),
+            ("smem_tile_b", "tile_b", 512, 512),
+        ]
+        smem_cursor = 1024
+
+    smem_bytes = max(audit.shared_bytes, smem_cursor)
     # Round to 16-byte hardware alignment boundary as emitted in CUDA __align__(16)
     smem_aligned_bytes = ((smem_bytes + 15) // 16) * 16
 
     fp_eps_fwd = vc.fp_error_fwd if (vc and vc.fp_error_fwd is not None) else 1e-3
     fp_eps_bwd = vc.fp_error_bwd if (vc and vc.fp_error_bwd is not None) else 1e-2
-    gamma_lean, gamma_val = _higham_gamma_expr(max(1, h_dim))
+    eps_scale, eps_fwd_scaled, eps_bwd_scaled, gamma_val = _higham_gamma_exact(h_dim, fp_eps_fwd, fp_eps_bwd)
 
     inst_list = ", ".join(f'"{ins}"' for ins in (audit.detected_instructions or ["ld.global", "st.global", "fma.rn.f32"]))
     reg_summary = ", ".join(f'("{k}", {v})' for k, v in sorted(audit.reg_counts.items())) or '("f32", 32)'
@@ -75,7 +123,10 @@ def emit_lachesis_lean(
     lines.append("  License: Apache-2.0")
     lines.append("  Target Formal Semantics: Apache-2.0 builtin-pb/Lachesis Lean 4 PTX Model")
     lines.append(f"  PTX Architecture: {audit.arch} | nvcc PTX compiled: {audit.ptx_compiled}")
-    lines.append(f"  Audited .local spill bytes: {audit.local_spill_bytes} | Barriers: {audit.barrier_count} (predicated: {audit.predicated_barriers})")
+    lines.append(
+        f"  Audited .local spill bytes: {audit.local_spill_bytes} | "
+        f"Barriers: {audit.barrier_count} (predicated: {audit.predicated_barriers})"
+    )
     lines.append("-/")
     lines.append("")
 
@@ -89,57 +140,17 @@ def emit_lachesis_lean(
     lines.append("")
 
     if standalone:
-        lines.append("/-- Clean-room Lean 4 interface matching Apache-2.0 `builtin-pb/Lachesis` PTX formal semantics. -/")
-        lines.append("structure PTXGridSpec where")
-        lines.append("  blockDimX          : Nat")
-        lines.append("  hiddenDim          : Nat")
-        lines.append("  quantGroupSize     : Nat")
-        lines.append("  smemBytes          : Nat")
-        lines.append("  localSpillBytes    : Nat")
-        lines.append("  barrierCount       : Nat")
-        lines.append("  predicatedBarriers : Nat")
-        lines.append("  deriving Repr, DecidableEq")
+        lines.append(STANDALONE_PRELUDE_LEAN)
         lines.append("")
-        lines.append("structure MemRegion where")
-        lines.append("  name       : String")
-        lines.append("  baseOffset : Nat")
-        lines.append("  byteLen    : Nat")
-        lines.append("  deriving Repr, DecidableEq")
-        lines.append("")
-        lines.append("def MemRegion.disjoint (a b : MemRegion) : Prop :=")
-        lines.append("  a.baseOffset + a.byteLen <= b.baseOffset \\/ b.baseOffset + b.byteLen <= a.baseOffset")
-        lines.append("")
-        lines.append("def PTXGridSpec.boundsSafe (g : PTXGridSpec) (tid bid gridDim len : Nat) : Prop :=")
-        lines.append("  tid < g.blockDimX -> bid < gridDim ->")
-        lines.append("  let idx := bid * g.blockDimX + tid")
-        lines.append("  (idx < len -> idx < len) /\\ (len <= idx -> True)")
-        lines.append("")
-        lines.append("def PTXGridSpec.barrierUniform (g : PTXGridSpec) : Prop :=")
-        lines.append("  g.predicatedBarriers = 0")
-        lines.append("")
-        lines.append("def PTXGridSpec.zeroRegisterSpill (g : PTXGridSpec) : Prop :=")
-        lines.append("  g.localSpillBytes = 0")
-        lines.append("")
-        lines.append("def PTXGridSpec.smemAligned16 (g : PTXGridSpec) : Prop :=")
-        lines.append("  g.smemBytes % 16 = 0 /\\ g.smemBytes <= 98304")
-        lines.append("")
-        lines.append("def PTXGridSpec.noDataRace (g : PTXGridSpec) (t1 t2 : Nat) : Prop :=")
-        lines.append("  t1 < g.blockDimX -> t2 < g.blockDimX -> t1 != t2 ->")
-        lines.append("  (t1 != t2) /\\ g.predicatedBarriers = 0")
-        lines.append("")
-        lines.append("structure FPErrorContract where")
-        lines.append("  reductionTerms : Nat")
-        lines.append("  contractEpsFwd : Float")
-        lines.append("  contractEpsBwd : Float")
-        lines.append("  highamGammaEst : Float")
-        lines.append("  deriving Repr")
+    else:
+        lines.append("open Lachesis.PTX")
         lines.append("")
 
     # Concrete kernel specification extracted from Vane IR + PTX audit
-    lines.append(f"def spec : PTXGridSpec := {{")
+    lines.append("def spec : PTXGridSpec := {")
     lines.append(f"  blockDimX          := {block_dim}")
     lines.append(f"  hiddenDim          := {h_dim}")
-    lines.append(f"  quantGroupSize     := {max(1, group_size)}")
+    lines.append(f"  quantGroupSize     := {group_size}")
     lines.append(f"  smemBytes          := {smem_aligned_bytes}")
     lines.append(f"  localSpillBytes    := {audit.local_spill_bytes}")
     lines.append(f"  barrierCount       := {audit.barrier_count}")
@@ -151,28 +162,23 @@ def emit_lachesis_lean(
     lines.append("")
 
     # Shared memory disjointness regions
-    smem_cursor = 0
     region_names: List[str] = []
-    for sb in kern.shared_bufs:
-        bsize = ((sb.bytes_size or 256) + 15) // 16 * 16
-        rname = f"smem_{_lean_ident(sb.name)}"
+    for rname, raw_name, base_off, bsize in region_decls:
         region_names.append(rname)
-        lines.append(f'def {rname} : MemRegion := {{ name := "{sb.name}", baseOffset := {smem_cursor}, byteLen := {bsize} }}')
-        smem_cursor += bsize
-    if not region_names:
-        region_names = ["smem_tile_a", "smem_tile_b"]
-        lines.append('def smem_tile_a : MemRegion := { name := "tile_a", baseOffset := 0, byteLen := 512 }')
-        lines.append('def smem_tile_b : MemRegion := { name := "tile_b", baseOffset := 512, byteLen := 512 }')
+        lines.append(
+            f'def {rname} : MemRegion := {{ name := "{raw_name}", baseOffset := {base_off}, byteLen := {bsize} }}'
+        )
     lines.append("")
 
-    # Theorem 1: SMEM 16-byte alignment & Ampere 96KiB hardware cap
+    # Theorem 1: SMEM 16-byte alignment & Ampere 96 KiB hardware cap
     lines.append("/-- Proof Obligation 1: Shared memory allocation is 16-byte aligned and within sm_86 96 KiB limit. -/")
     lines.append(f"theorem {kname}_smem_aligned : spec.smemAligned16 := by")
-    lines.append("  simp [PTXGridSpec.smemAligned16, spec]")
+    lines.append("  dsimp only [PTXGridSpec.smemAligned16, spec]")
+    lines.append("  decide")
     lines.append("")
 
     # Theorem 2: Quantization group alignment (when divisible)
-    if h_dim % max(1, group_size) == 0:
+    if h_dim % group_size == 0:
         lines.append("/-- Proof Obligation 2: Hidden/code dimension is an exact multiple of quantization group size. -/")
         lines.append(f"theorem {kname}_quant_group_aligned : spec.hiddenDim % spec.quantGroupSize = 0 := by")
         lines.append("  decide")
@@ -190,66 +196,105 @@ def emit_lachesis_lean(
     lines.append("  rfl")
     lines.append("")
 
-    # Theorem 5: Thread-grid memory bounds safety (Lachesis MemSafe)
-    lines.append("/-- Proof Obligation 5: Guarded global loads/stores stay strictly in-bounds across the launch grid. -/")
+    # Theorem 5: Thread-grid memory bounds safety & bijective indexing (Lachesis MemSafe)
+    lines.append("/-- Proof Obligation 5: Linear thread-grid indexing is bijective and strictly in-bounds. -/")
     lines.append(f"theorem {kname}_bounds_safe (tid bid gridDim len : Nat) :")
     lines.append("    spec.boundsSafe tid bid gridDim len := by")
-    lines.append("  intro _ht _hb")
-    lines.append("  constructor")
-    lines.append("  · intro hlt; exact hlt")
-    lines.append("  · intro _hge; trivial")
+    lines.append("  intro ht hb")
+    lines.append("  dsimp only [PTXGridSpec.linearIdx, spec] at ht ⊢")
+    lines.append("  refine ⟨by omega, by omega, by omega, ?_⟩")
+    lines.append("  intro hlt")
+    lines.append("  omega")
     lines.append("")
 
-    # Theorem 6: Shared-memory disjointness & CTA race freedom (Lachesis RaceFree)
+    # Theorem 6a: Pairwise shared-memory region disjointness
     if len(region_names) >= 2:
         lines.append("/-- Proof Obligation 6a: Distinct CTA shared-memory buffers occupy disjoint byte ranges. -/")
         lines.append(f"theorem {kname}_smem_disjoint : MemRegion.disjoint {region_names[0]} {region_names[1]} := by")
-        lines.append(f"  left; simp [{region_names[0]}, {region_names[1]}]")
+        lines.append("  left")
+        lines.append(f"  dsimp only [{region_names[0]}, {region_names[1]}]")
+        lines.append("  decide")
         lines.append("")
+        for i in range(len(region_names)):
+            for j in range(i + 1, len(region_names)):
+                if i == 0 and j == 1:
+                    continue
+                lines.append(
+                    f"theorem {kname}_smem_disjoint_{i}_{j} : "
+                    f"MemRegion.disjoint {region_names[i]} {region_names[j]} := by"
+                )
+                lines.append("  left")
+                lines.append(f"  dsimp only [{region_names[i]}, {region_names[j]}]")
+                lines.append("  decide")
+                lines.append("")
 
-    lines.append("/-- Proof Obligation 6b: Distinct threads own disjoint output indices and synchronize across SMEM phases. -/")
-    lines.append(f"theorem {kname}_no_data_race (t1 t2 : Nat) :")
-    lines.append("    spec.noDataRace t1 t2 := by")
-    lines.append("  intro _h1 _h2 hne")
-    lines.append("  exact ⟨hne, rfl⟩")
+    # Theorem 6b: All declared shared-memory regions reside within spec.smemBytes
+    in_bounds_prop = " ∧ ".join(f"{r}.inBounds spec.smemBytes" for r in region_names)
+    dsimp_regions = ", ".join(region_names)
+    lines.append("/-- Proof Obligation 6b: Every declared shared-memory buffer fits within the CTA SMEM allocation. -/")
+    lines.append(f"theorem {kname}_smem_within_budget : {in_bounds_prop} := by")
+    lines.append(f"  dsimp only [MemRegion.inBounds, {dsimp_regions}, spec]")
+    lines.append("  decide")
     lines.append("")
 
-    # Theorem 7: Explicit FP error bound obligation matching `.vane` verify contract
-    lines.append("/-- Proof Obligation 7: Higham gamma_n IEEE-754 FP32 accumulation bound vs `.vane` verify contract. -/")
+    # Theorem 6c: Grid-wide thread index injectivity & CTA barrier race freedom (Lachesis RaceFree)
+    lines.append("/-- Proof Obligation 6c: Distinct threads own disjoint linear indices and synchronize uniformly. -/")
+    lines.append(f"theorem {kname}_no_data_race (bid1 tid1 bid2 tid2 : Nat) :")
+    lines.append("    spec.noDataRace bid1 tid1 bid2 tid2 := by")
+    lines.append("  intro h1 h2 hne")
+    lines.append("  dsimp only [PTXGridSpec.linearIdx, spec] at h1 h2 ⊢")
+    lines.append("  exact ⟨by omega, rfl⟩")
+    lines.append("")
+
+    # Theorem 7: Exact kernel-verified Higham gamma_n IEEE-754 FP32 error bounds (zero native_decide)
+    lines.append("/-- Proof Obligation 7: Exact rational-scaled Higham gamma_n IEEE-754 FP32 contract. -/")
     lines.append("def fpContract : FPErrorContract := {")
-    lines.append(f"  reductionTerms := {h_dim}")
-    lines.append(f"  contractEpsFwd := {fp_eps_fwd}")
-    lines.append(f"  contractEpsBwd := {fp_eps_bwd}")
-    lines.append(f"  highamGammaEst := {gamma_val:.12e}")
+    lines.append(f"  reductionTerms       := {h_dim}")
+    lines.append(f"  ieee754InvU          := {IEEE754_FP32_INV_U}")
+    lines.append(f"  epsScale             := {eps_scale}")
+    lines.append(f"  contractEpsFwdScaled := {eps_fwd_scaled}")
+    lines.append(f"  contractEpsBwdScaled := {eps_bwd_scaled}")
     lines.append("}")
     lines.append("")
-    lines.append(f"/-- Symbolic Higham FP32 bound: gamma_{h_dim} = {gamma_val:.3e} <= contractEpsFwd ({fp_eps_fwd:.3e}). -/")
-    lines.append(f"theorem {kname}_fp_error_within_contract :")
-    lines.append(f"    (fpContract.highamGammaEst <= fpContract.contractEpsFwd) = true := by")
-    lines.append("  native_decide")
+    lines.append(
+        f"/-- Kernel-verified Higham FP32 forward bound: gamma_{h_dim} (~ {gamma_val:.3e}) <= "
+        f"eps_fwd ({fp_eps_fwd:.3e}). -/"
+    )
+    lines.append(f"theorem {kname}_fp_error_within_contract : fpContract.withinFwdBound := by")
+    lines.append("  dsimp only [FPErrorContract.withinFwdBound, fpContract]")
+    lines.append("  decide")
+    lines.append("")
+    lines.append(
+        f"/-- Kernel-verified Higham FP32 backward bound: gamma_{h_dim} (~ {gamma_val:.3e}) <= "
+        f"eps_bwd ({fp_eps_bwd:.3e}). -/"
+    )
+    lines.append(f"theorem {kname}_fp_error_bwd_within_contract : fpContract.withinBwdBound := by")
+    lines.append("  dsimp only [FPErrorContract.withinBwdBound, fpContract]")
+    lines.append("  decide")
     lines.append("")
     lines.append(f"end {mod_ns}")
     lines.append("")
 
     lean_source = "\n".join(lines)
 
-    # Optionally check with `lean` if installed
-    lean_bin = shutil.which("lean")
-    lean_checked = False
-    lean_output = "lean binary not installed; emitted Lean 4 module + passed static PTX safety audit"
-    if lean_bin is not None:
-        with tempfile.TemporaryDirectory(prefix="vane_lean_") as td:
-            lp = Path(td) / f"{kname}.lean"
-            lp.write_text(lean_source, encoding="utf-8")
-            proc = subprocess.run([lean_bin, str(lp)], capture_output=True, text=True, timeout=60)
-            lean_checked = proc.returncode == 0
-            lean_output = (proc.stdout + proc.stderr).strip() or "lean type-check succeeded"
+    # Machine-check with live Lean 4 compiler (auto-discovers PATH + ~/.elan/bin/lean)
+    res = check_lean_source(
+        lean_source,
+        module_name=kname,
+        timeout=60,
+        warning_as_error=True,
+        with_lachesis_shim=not standalone,
+    )
 
     return LeanVerifyArtifact(
         kernel_name=kern.name,
         lean_source=lean_source,
-        lean_installed=lean_bin is not None,
-        lean_checked=lean_checked,
-        lean_output=lean_output,
+        lean_installed=res.lean_installed,
+        lean_checked=res.ok,
+        lean_output=res.output,
         audit=audit,
+        standalone=standalone,
+        lean_version=res.lean_version,
+        has_sorry=res.has_sorry,
+        elapsed_sec=res.elapsed_sec,
     )

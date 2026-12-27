@@ -1,0 +1,165 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Vane",
+  "scopeName": "source.vane",
+  "fileTypes": ["vane"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#memory-tiers" },
+    { "include": "#byte-literals" },
+    { "include": "#numbers" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#codecs-and-types" },
+    { "include": "#verify-rules" },
+    { "include": "#builtin-ops" },
+    { "include": "#constants" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.vane",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.vane",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.vane",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.vane",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "memory-tiers": {
+      "patterns": [
+        {
+          "name": "constant.language.memory-tier.vane",
+          "match": "\\b(?:L0\\.(?:REG|SMEM|SRAM)|L1\\.(?:VRAM_CACHE|VRAM|HBM)|L2\\.(?:PINNED_RAM|RAM)|L3\\.(?:NVME_DIRECT|NVME))\\b"
+        }
+      ]
+    },
+    "byte-literals": {
+      "patterns": [
+        {
+          "name": "constant.numeric.bytes.vane",
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|B)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.vane",
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*)(?:[eE][+-]?[0-9]+)?\\b|\\b[0-9][0-9_]*[eE][+-]?[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.vane",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(arch|kernel|schedule|verify)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.vane" },
+            "2": { "name": "entity.name.type.vane" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.vane",
+          "match": "\\b(?:arch|kernel|schedule|verify|for|layer|in|tile|step|if|else|return|sync|backward)\\b"
+        },
+        {
+          "name": "keyword.storage.vane",
+          "match": "\\b(?:shared|let)\\b"
+        },
+        {
+          "name": "keyword.other.schedule.vane",
+          "match": "\\b(?:pin|stream|prefetch|overlap|graph|tier_budget|cpu_split)\\b"
+        }
+      ]
+    },
+    "codecs-and-types": {
+      "patterns": [
+        {
+          "name": "storage.type.codec.vane",
+          "match": "\\b(?:iq4_xs|iq3_s|kvbits_int4|turbo3_tcq|cptc3_s4|prq_lcg|int4|f32|bf16|f16|i32|u32|u8|bool)\\b"
+        }
+      ]
+    },
+    "verify-rules": {
+      "patterns": [
+        {
+          "name": "support.constant.verify.vane",
+          "match": "\\b(?:no_data_race|bounds_safe|barrier_uniform|zero_register_spill|fp_error|vram_budget|ram_budget|nvme_budget|kv_bytes_per_token|quant_align)\\b"
+        }
+      ]
+    },
+    "builtin-ops": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.vane",
+          "match": "\\b(?:rmsnorm|layernorm|softmax|silu|gelu|swiglu|geglu|relu|sigmoid|tanh|exp|log|sqrt|rsqrt|abs|pow|clamp|max|min|sum|mean|reduce|dequant|dot|matmul|where|cyclic_slice|rope_mean_dot|scan|gqa|mla|kda_recurrent|moe_ffn|ple|ple_inject|lora|loop_core|lm_head|triton_fused)\\b(?=\\s*\\()"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.vane",
+          "match": "\\b(?:true|false)\\b"
+        },
+        {
+          "name": "support.constant.backend.vane",
+          "match": "\\b(?:cuda_graph|metal_icb|musa_graph|io_uring_odirect|slru|lfu_lru|lru|exact_autograd|frozen_base_qlora|tree_fp32|fp32_master|muon|decode|prefill|all|auto|mhc)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.vane",
+          "match": "->|\\.\\."
+        },
+        {
+          "name": "keyword.operator.comparison.vane",
+          "match": "<=|>=|==|!=|<|>"
+        },
+        {
+          "name": "keyword.operator.logical.vane",
+          "match": "&&|\\|\\||\\||!"
+        },
+        {
+          "name": "keyword.operator.assignment.vane",
+          "match": "\\+=|-=|\\*=|="
+        },
+        {
+          "name": "keyword.operator.arithmetic.vane",
+          "match": "[+\\-*/%?]"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "name": "vane-lang",
+  "displayName": "Vane (.vane) DSL",
+  "description": "Syntax highlighting and language support for the Vane (.vane) sparse streaming & GPU kernel DSL",
+  "version": "0.3.0",
+  "publisher": "vane-ese",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "vane",
+    "dsl",
+    "gpu",
+    "cuda",
+    "triton",
+    "moe",
+    "ese"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "vane",
+        "aliases": [
+          "Vane",
+          "vane"
+        ],
+        "extensions": [
+          ".vane"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vane",
+        "scopeName": "source.vane",
+        "path": "./syntaxes/vane.tmLanguage.json"
+      }
+    ]
+  }
+}

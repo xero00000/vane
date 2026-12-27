@@ -16,7 +16,8 @@ from dataclasses import dataclass
 import re
 from typing import Optional
 
-from ..ir import KernelIR, VerifyContractIR
+from ..ir import KernelIR, ScheduleIR, VerifyContractIR
+from .general_codegen import emit_general_cuda, emit_general_triton
 
 
 @dataclass
@@ -1402,30 +1403,42 @@ def {cname}(x: torch.Tensor) -> torch.Tensor:
 # Public Entry Points
 # ============================================================================
 
-def emit_cuda(kern: KernelIR, vc: Optional[VerifyContractIR] = None) -> str:
+def emit_cuda(
+    kern: KernelIR,
+    vc: Optional[VerifyContractIR] = None,
+    sched: Optional[ScheduleIR] = None,
+) -> str:
     if kern.kernel_kind == "rmsnorm_swiglu_int4":
         return _emit_rmsnorm_swiglu_int4_cuda(kern, vc)
     if kern.kernel_kind == "kvbits_cyclic_attn":
         return _emit_kvbits_cyclic_attn_cuda(kern, vc)
     if kern.kernel_kind == "kda_gated_delta":
         return _emit_kda_gated_delta_cuda(kern, vc)
-    return _emit_generic_cuda(kern)
+    return emit_general_cuda(kern, sched=sched, vc=vc)
 
 
-def emit_triton(kern: KernelIR, vc: Optional[VerifyContractIR] = None) -> str:
+def emit_triton(
+    kern: KernelIR,
+    vc: Optional[VerifyContractIR] = None,
+    sched: Optional[ScheduleIR] = None,
+) -> str:
     if kern.kernel_kind == "rmsnorm_swiglu_int4":
         return _emit_rmsnorm_swiglu_int4_triton(kern, vc)
     if kern.kernel_kind == "kvbits_cyclic_attn":
         return _emit_kvbits_cyclic_attn_triton(kern, vc)
     if kern.kernel_kind == "kda_gated_delta":
         return _emit_kda_gated_delta_triton(kern, vc)
-    return _emit_generic_triton(kern)
+    return emit_general_triton(kern, sched=sched, vc=vc)
 
 
-def emit_dual(kern: KernelIR, vc: Optional[VerifyContractIR] = None) -> DualEmitResult:
+def emit_dual(
+    kern: KernelIR,
+    vc: Optional[VerifyContractIR] = None,
+    sched: Optional[ScheduleIR] = None,
+) -> DualEmitResult:
     return DualEmitResult(
         kernel_name=kern.name,
         kernel_kind=kern.kernel_kind,
-        cuda_source=emit_cuda(kern, vc),
-        triton_source=emit_triton(kern, vc),
+        cuda_source=emit_cuda(kern, vc=vc, sched=sched),
+        triton_source=emit_triton(kern, vc=vc, sched=sched),
     )

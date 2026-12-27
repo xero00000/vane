@@ -1,0 +1,49 @@
+// Copyright 2026 Vane / Expert Streaming Engine (ESE) Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Custom Kernel Example 1: Fused Residual Add + RMSNorm + GeGLU Activation
+// Compiles via General SSA + Reverse-Mode AD Dual Emitter to BOTH:
+//   - Zero-spill CUDA C++ (warp-shuffle FP32 tree reduction + CTA-uniform barriers)
+//   - Matched Triton + PyTorch Autograd (forward + automatic reverse-mode backward)
+
+kernel geglu_rmsnorm_residual<H=256, BLOCK_SIZE=128, EPS=1e-6>(
+  x: f32[M, H],
+  gate: f32[M, H],
+  residual: f32[M, H],
+  gamma: f32[H]
+) -> f32[M, H] {
+  shared s_hidden: f32[H]
+  shared s_red: f32[32]
+
+  let h = x + residual
+  s_hidden = h
+  sync()
+  let x_norm = rmsnorm(s_hidden, gamma, eps=EPS)
+  // Exact tanh-GELU identity: 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))
+  //                        == g * sigmoid(2 * sqrt(2/pi) * (g + 0.044715 * g^3))
+  let gate_cubic = gate + 0.044715 * gate * gate * gate
+  let gate_gelu = gate * sigmoid(1.5957691216057308 * gate_cubic)
+  let y = gate_gelu * x_norm
+
+  backward {
+    mode = exact_autograd
+    match_reduction = tree_fp32
+  }
+  return y
+}
+
+schedule GeGLURMSNormResidualSched for geglu_rmsnorm_residual {
+  pin(s_hidden, s_red) -> L0.SMEM
+  stream(x, gate, residual, gamma) -> L1.VRAM -> L0.REG
+  graph(decode) -> cuda_graph | metal_icb | musa_graph
+  backward(x, gate, residual, gamma) -> triton_fused(fp32_master)
+}
+
+verify GeGLURMSNormResidualVerify for geglu_rmsnorm_residual {
+  no_data_race
+  bounds_safe
+  barrier_uniform
+  zero_register_spill
+  fp_error(fwd) <= 1e-3
+  fp_error(bwd) <= 1e-3
+}

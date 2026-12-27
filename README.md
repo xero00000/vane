@@ -1,36 +1,49 @@
 # Vane (`.vane` / `vanec`)
 
-**ESE's Native Halide-Style Sparse Streaming & GPU Kernel Domain-Specific Language**
+**ESE's Native Halide-Style Sparse Streaming, Multi-Target GPU Kernel & Formal Verification Compiler**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 In a turbine, a **vane** guides high-velocity flow directly into the active rotor with zero turbulence. **Vane** separates **sparse model/kernel math** from **5-tier hardware streaming schedules** (`L0.REG < L0.SMEM < L1.VRAM < L2.PINNED_RAM < L3.NVME_DIRECT`) and **formal verification contracts**, compiling a single `.vane` source into:
 
-1. **ESE C++ Graph Builders (`--target ese-cpp`)** — clean, compilable `llm_build_context::build_<name>()` code using real ESE / `ggml` primitives (`llm_build_norm`, `llm_build_lora_mm`, `llm_build_moe_ffn`, `llm_build_std_moe_ffn`, `llm_lora_touches_any`, `delta_net`, `mhc_loop`, `gpu_expert_cache`, `LatentMoE`, `MLA`, `PLE`, `KVBits`).
-2. **Zero-TIM Dual GPU Kernels (`--target cuda`, `--target triton`, `--target dual`)** — compiles `.vane` kernels into **both** runnable CUDA C++ / inline PTX (inference path) **and** numerically matched Triton + PyTorch autograd forward & backward passes (training path), eliminating RL/QLoRA Training-Inference Mismatch (TIM).
-3. **Formal Verification (`--verify-lean`)** — emits Lean 4 formal proof obligations targeting Apache-2.0 `builtin-pb/Lachesis` PTX formal semantics plus runs an immediate static PTX/IR safety & 0-spill auditor.
+1. **ESE C++ Graph Builders & Live CMake Integration (`--target ese-cpp`, `vanec build`)** — emits compilable `llm_build_context::build_<name>()` C++ code plus drop-in `.cmake` fragments that compile and link directly against ESE's `libllama.so` and `libggml.so` (`gpu_expert_cache`, `LatentMoE`, `MLA`, `PLE`, `KVBits`, `delta_net`, `mhc_loop`).
+2. **General AST → SSA / Halide-Tile → Reverse-Mode AD → Zero-TIM Dual GPU Kernels (`--target cuda`, `--target triton`, `--target dual`)** — compiles both flagship specialized kernels (`rmsnorm_swiglu_int4`, `kvbits_cyclic_attn`, `kda_gated_delta`) and **arbitrary user-written `.vane` kernels** into matched 0-spill CUDA C++ / PTX (inference path) **and** Triton + PyTorch `autograd.Function` with automatic symbolic reverse-mode backward passes (training path).
+3. **Multi-Vendor Hardware Backends (`--target musa`, `--target metal`, `--target cpu-avx`, `--target all`)** — emits Moore Threads **MUSA** (`.mu` + `musaGraph_t`), Apple Silicon **Metal** (`.metal` + `simd_sum` + ICB metadata), and compilable x86_64 **AVX2/FMA** C++17 with portable scalar fallback.
+4. **Live Lean 4 + `builtin-pb/Lachesis` Formal Proofs (`--verify-lean`, `--lake-workspace`)** — audits `nvcc --ptx` for 0 register spills and warp-uniform barriers, emits Lean 4 theorems with exact integer-scaled rational Higham FP32 bounds (zero `sorry`, zero `native_decide`), and machine-checks them live via `lean -DwarningAsError=true` and `lake build`.
+5. **One-Command Parity & Compiler-Verified Corpus (`vanec parity`, `python3 -m vane.corpus`)** — runs live CUDA vs. Triton vs. CPU-AVX forward/backward parity + timing benchmarks, and generates 100%-compiler-verified SFT/RLVR `.vane` training datasets.
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Static type, shape, quant-alignment, tier-ordering, and VRAM budget check
+# Install editable CLI entry point (`vanec`)
+pip install -e .
+
+# 1. Static type, shape, quant-alignment, 5-tier ordering, and VRAM budget check
 ./vanec check examples/arch/qwen4_exp.vane
 ./vanec check examples/arch/hy_v4_flash.vane
 ./vanec check examples/arch/kvbits_native_moe.vane
+./vanec check examples/kernels/geglu_rmsnorm_residual.vane
 
-# 2. Emit ESE C++ graph builder + streaming schedule descriptor
-./vanec compile examples/arch/qwen4_exp.vane --target ese-cpp -o out/build_qwen4_exp.cpp
+# 2. Emit ESE C++ graph builder OR compile & link directly against a local ESE build
+./vanec compile examples/arch/hy_v4_flash.vane --target ese-cpp -o out/build_hy_v4_flash.cpp
+./vanec build examples/arch/hy_v4_flash.vane --ese-root /path/to/expert-streaming-engine --run -o out/
 
-# 3. Zero-TIM Dual Emission: CUDA C++/PTX + Triton/PyTorch Autograd + Lean 4 Lachesis proofs
-./vanec compile examples/kernels/rmsnorm_swiglu_int4.vane --target dual --verify-lean -o out/
-./vanec compile examples/kernels/kvbits_cyclic_attn.vane --target dual --verify-lean -o out/
-./vanec compile examples/kernels/kda_gated_delta.vane --target dual --verify-lean -o out/
+# 3. Compile any kernel to ALL targets (CUDA + Triton + MUSA + Metal + CPU-AVX) + live Lean 4 / Lake proofs
+./vanec compile examples/kernels/rmsnorm_swiglu_int4.vane --target all --verify-lean --lake-workspace -o out/
+./vanec compile examples/kernels/geglu_rmsnorm_residual.vane --target dual --verify-lean -o out/
 
-# 4. Run full verification suite (lexer/parser, verifier, g++ ESE syntax check, live GPU parity, Lachesis/PTX audit)
+# 4. Run live GPU/CPU forward + backward numerical parity & latency benchmark
+./vanec parity examples/kernels/rmsnorm_swiglu_int4.vane --cpu-avx
+./vanec parity examples/kernels/geglu_rmsnorm_residual.vane
+
+# 5. Generate an execution-verified `.vane` training corpus (arch, kernel, schedule, compiler-repair)
+python3 -m vane.corpus --count 2500 --output vane_verified_corpus.jsonl --nvcc-sample 96 --lean-sample 48
+
+# 6. Run the full verification suite
 python3 -m pytest -s
-# Optional: validate emitted ESE C++ against a local ESE checkout
+# With live ESE libllama.so / libggml.so compile + link + execute checks:
 ESE_ROOT=/path/to/expert-streaming-engine python3 -m pytest -s
 ```
 
@@ -78,10 +91,13 @@ verify KVBitsNativeMoEContract for KVBitsNativeMoE {
 ## Project Layout
 
 - [`VANE_SPEC.md`](VANE_SPEC.md) — Formal EBNF grammar, codec registry, 5-tier lattice, and verification semantics.
-- [`vane/`](vane/) — Zero-dependency compiler package (`lexer.py`, `parser.py`, `ast_nodes.py`, `types.py`, `ir.py`, `verify.py`, `ptx_audit.py`, `cli.py`, and `backends/`).
-- [`examples/arch/`](examples/arch/) — Flagship `.vane` architectures (`qwen4_exp.vane`, `hy_v4_flash.vane`, `kvbits_native_moe.vane`).
-- [`examples/kernels/`](examples/kernels/) — Flagship `.vane` kernels (`rmsnorm_swiglu_int4.vane`, `kvbits_cyclic_attn.vane`, `kda_gated_delta.vane`).
-- [`tests/`](tests/) — End-to-end test suite including real `g++ -fsyntax-only` against ESE headers, live RTX 3060 Ti CUDA + Triton forward/backward numerical parity, and `nvcc --ptx` 0-spill & Lachesis Lean 4 verification.
+- [`vane/`](vane/) — Zero-dependency compiler package:
+  - Core frontend & IR: `lexer.py`, `parser.py`, `ast_nodes.py`, `types.py`, `ir.py`, `ssa.py` (Halide tile IR + reverse-mode AD), `verify.py`, `ptx_audit.py`, `parity.py`, `corpus.py`, `cli.py`.
+  - Backends (`vane/backends/`): `ese_cpp.py`, `ese_builder.py` (CMake + live ESE linking), `zero_tim.py`, `general_codegen.py`, `multi_target.py` (MUSA / Metal / CPU-AVX), `lachesis_lean.py`, `lean_runner.py` (live Lean 4 / Lake checker).
+- [`examples/`](examples/) — Flagship `.vane` architectures (`examples/arch/`), specialized + custom general kernels (`examples/kernels/`), and a 60-record 100%-verified SFT/RLVR corpus sample (`examples/corpus/`).
+- [`editors/vscode-vane/`](editors/vscode-vane/) — VS Code TextMate syntax highlighting extension for `.vane`.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — GitHub Actions CI running compiler/CPU-AVX/CMake tests plus live Lean 4 proof verification.
+- [`tests/`](tests/) — End-to-end test suite covering parser/IR, static verifier, live ESE `libllama.so`/`libggml.so` linking, live GPU CUDA+Triton forward/backward parity, live AVX2/FMA CPU parity, live Lean 4 + `lake build` proofs, CLI parity/build, and verified corpus generation.
 
 ## License
 

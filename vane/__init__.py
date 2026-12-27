@@ -7,7 +7,7 @@ from .parser import format_ast, parse_file, parse_source
 from .ir import ModuleIR, lower_to_ir
 from .verify import VerificationDiagnostic, VerificationReport, verify_module
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
